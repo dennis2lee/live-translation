@@ -41,6 +41,10 @@ type playRing struct {
 	starvedBytes int64
 	// trimmed is silence skipped to keep the queue short. See skipSilentHead.
 	trimmed int64
+	// played is the real audio handed to the device. Next to what was
+	// written, it is how a log tells "the device took the speech" from "the
+	// speech arrived and went nowhere".
+	played int64
 }
 
 // newPlayRing builds a ring of the given size in bytes.
@@ -127,6 +131,7 @@ func (r *playRing) Read(dst []byte) int {
 			copy(dst[split:], r.buf[:n-split])
 		}
 		r.readPos += int64(n)
+		r.played += int64(n)
 	}
 	if n < len(dst) {
 		clear(dst[n:])
@@ -149,6 +154,13 @@ func (r *playRing) Stats() (starved, starvedBytes, dropped int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.starved, r.starvedBytes, r.dropped
+}
+
+// Played is how much real audio the device has taken, in bytes.
+func (r *playRing) Played() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.played
 }
 
 // Trimmed is how much silence has been discarded to keep the queue short —

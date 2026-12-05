@@ -135,6 +135,12 @@ type Window struct {
 	// pointer runs on the UI goroutine.
 	voice       localVoice
 	voiceActive atomic.Bool
+	// audioAt is when the service last sent translated speech, in UnixNano.
+	// Atomic because speakAudio runs on the translator's goroutine.
+	audioAt atomic.Int64
+	// speech is the watch kept on the output: see checkSpeech. UI goroutine
+	// only.
+	speech speechWatch
 
 	musicGate *classify.Gate
 	yamnet    *classify.Model
@@ -579,7 +585,9 @@ func (w *Window) applySpeechChanges(old config.Settings) {
 		// Switching between two local voices is not worth a device restart —
 		// the next line simply comes out in the new voice. Switching to or
 		// from the model's voice changes which source feeds the player, so
-		// the speaker has to come or go.
+		// the speaker has to come or go. A newly chosen voice gets a fresh
+		// chance even if the old one was given up on.
+		w.speech.brokenVoice = ""
 		switch chosen := next.VoiceFor(next.TargetLanguageCode); {
 		case chosen == "":
 			w.stopVoice()
@@ -588,10 +596,15 @@ func (w *Window) applySpeechChanges(old config.Settings) {
 		default:
 			w.voice.SetVoice(chosen)
 		}
-	case old.SpeechVolume != next.SpeechVolume:
-		// Never reopen for this. The gain is read per block, so the slider
-		// takes effect on the next one with no gap.
-		player.SetVolume(w.speechGain())
+	}
+	// Never reopen for this. The gain is read per block, so the slider takes
+	// effect on the next one with no gap. Outside the switch, which stops at
+	// its first match: a voice and a volume changed in one Apply used to keep
+	// the old volume until the next session.
+	if old.SpeechVolume != next.SpeechVolume {
+		if p := w.player.Load(); p != nil {
+			p.SetVolume(w.speechGain())
+		}
 	}
 }
 
@@ -744,6 +757,9 @@ func (w *Window) translatorOptions(ring *audio.Ring, apiKey string) translator.O
 // With no player — speech switched off, or a device that would not open — the
 // bytes go where they went before 1.2.0, which is nowhere.
 func (w *Window) speakAudio(pcm []byte) {
+	// Before anything else: this is that the service sent speech, whoever
+	// ends up playing it. See checkSpeech.
+	w.audioAt.Store(time.Now().UnixNano())
 	// With a chosen voice the model's audio is dropped here rather than never
 	// requested: it is generated whether or not anyone listens, and failing to
 	// *read* it stalls the stream. Reading and discarding is the contract.
@@ -762,7 +778,7 @@ func (w *Window) speakAudio(pcm []byte) {
 // model's voice without saying so would look like the setting did nothing.
 func (w *Window) startVoice() {
 	want := w.settings.VoiceFor(w.settings.TargetLanguageCode)
-	if w.voice != nil || want == "" {
+	if w.voice != nil || want == "" || want == w.speech.brokenVoice {
 		return
 	}
 	if !tts.Available() {
@@ -841,6 +857,11 @@ func (w *Window) stopVoice() {
 	// freeze gate; it must not play first when the model's voice comes back.
 	w.resetSpeech()
 	w.voiceActive.Store(false)
+	if stats, ok := w.voice.(interface{ Stats() (int64, int64, int64) }); ok {
+		spoken, dropped, failed := stats.Stats()
+		slog.Info("local voice stopped", "voice", w.voice.Voice(),
+			"spoken", spoken, "dropped", dropped, "failed", failed)
+	}
 	if w.voice != nil {
 		guard("stopping local speech", w.voice.Stop)
 		w.voice = nil
@@ -869,6 +890,8 @@ type localVoice interface {
 	Voice() string
 	Clear()
 	Stop()
+	// Failing is how many lines in a row could not be synthesized.
+	Failing() int
 }
 
 type speaker interface {
@@ -886,6 +909,8 @@ type speaker interface {
 	// Flush drops what is queued and not yet heard.
 	Flush()
 	SetVolume(v float64)
+	// Fault says why the open device has stopped playing, or "".
+	Fault(now time.Time) string
 }
 
 // playerRef boxes the interface so it can live in an atomic.Pointer.
@@ -909,9 +934,22 @@ func (w *Window) startPlayer() {
 	player.SetVolume(w.speechGain())
 	dev, err := player.Start()
 	if err != nil {
-		slog.Error("could not open the output device", "err", err)
-		w.showNotice("Cannot speak the translation: " + err.Error())
+		slog.Error("could not open the output device", "err", err,
+			"device", w.settings.OutputDeviceName, "attempt", w.speech.retries+1)
+		// Said once, and again only if the reason changes: the retries go on
+		// all session, and a notice every 30 s would cover the captions for a
+		// fifth of it (the red team, 1.16.2).
+		if why := err.Error(); w.speech.retries == 0 || why != w.speech.lastOpenErr {
+			w.showNotice("Cannot speak the translation: " + why)
+			w.speech.lastOpenErr = why
+		}
+		w.speech.failedToOpen(time.Now())
 		return
+	}
+	w.speech.opened(time.Now())
+	if w.settings.SpeechVolume == 0 {
+		// Legal, and otherwise indistinguishable from speech that is broken.
+		w.showNotice("Speech volume is at 0% — raise it in Preferences")
 	}
 	if w.settings.OutputDeviceName != "" && dev.Name != w.settings.OutputDeviceName {
 		slog.Warn("requested output device unavailable", "using", dev.Name)
@@ -1046,7 +1084,10 @@ func (w *Window) StartTranslation() {
 	}
 
 	// Before tr.Start, so the first blob of translated speech already has
-	// somewhere to go.
+	// somewhere to go. A new session gets a fresh watch: a voice that failed
+	// last time is tried again, and a device that would not open is retried
+	// from the shortest wait.
+	w.speech = speechWatch{since: time.Now()}
 	w.startPlayer()
 
 	if err := tr.Start(); err != nil {
@@ -1086,6 +1127,9 @@ func (w *Window) StopTranslation() {
 	guard("stopping the music gate", w.stopMusicGate)
 	// After the translator, so nothing is still writing into it.
 	w.stopPlayer()
+	// The watch belongs to the session. StartTranslation starts a new one;
+	// this stops a give-up or a backoff from one session reaching the next.
+	w.speech = speechWatch{}
 	if capture != nil {
 		guard("stopping audio capture", capture.Stop)
 	}
@@ -1135,6 +1179,7 @@ func (w *Window) ClearCaptions() {
 // --- callbacks, on the UI goroutine ---------------------------------------
 
 func (w *Window) onTargetText(text string) {
+	w.speech.noteCaption(time.Now(), time.Unix(0, w.audioAt.Load()))
 	if w.buffer.Feed(text, nowSeconds()) {
 		w.pushLines()
 	}
@@ -1225,6 +1270,7 @@ func (w *Window) onTick() {
 		w.pushLines()
 	}
 	w.recordNewLines()
+	w.checkSpeech(time.Now())
 	if known {
 		w.checkInputLevel(peak)
 	}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gen2brain/malgo"
 
@@ -81,6 +82,12 @@ const (
 	// are gaps between words, and 83 of 180 pauses in the measured run were
 	// 100 ms or less.
 	PlayPauseKeepMS = 100
+	// PlayStallSeconds is how long a running device may go without asking for
+	// audio before it is taken to have stopped. It asks every PlayCallbackMS,
+	// so three seconds is 150 missed calls — never a slow callback, always a
+	// device that has gone: unplugged, switched off, taken by another
+	// application, or lost by the system's audio service.
+	PlayStallSeconds = 3
 )
 
 // Player speaks the translated audio the model sends back.
@@ -147,6 +154,13 @@ type Player struct {
 	// WriteSpeech goes through it — a test chime is a decaying sine, exactly
 	// the shape it removes.
 	freeze *freezeGate
+
+	// lastCallback is when the device last asked for audio, in UnixNano, and
+	// deviceStopped is set by the device's own stop notification. closing
+	// tells that notification apart from the one Stop causes. See Fault.
+	lastCallback  atomic.Int64
+	deviceStopped atomic.Bool
+	closing       atomic.Bool
 
 	// arrivalSilence is how long the silence arriving right now has run, in
 	// bytes at the device format, across writes. See shedArrivingSilence.
@@ -253,10 +267,14 @@ func (p *Player) Start() (OutputDevice, error) {
 	cfg.PeriodSizeInMilliseconds = PlayCallbackMS
 
 	// Published before the device exists, so the first callback already sees a
-	// complete state.
+	// complete state. The clock starts now, so a device that never once asks
+	// for audio is caught too.
+	p.lastCallback.Store(time.Now().UnixNano())
+	p.deviceStopped.Store(false)
+	p.closing.Store(false)
 	p.active.Store(state)
 
-	device, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: p.onPlayback})
+	device, err := malgo.InitDevice(ctx.Context, cfg, p.callbacks())
 	if err != nil {
 		p.active.Store(nil)
 		converter.Close()
@@ -287,6 +305,9 @@ func (p *Player) Stop() {
 		return
 	}
 
+	// Before anything stops: the device's stop notification that follows is
+	// this one, not the device going away.
+	p.closing.Store(true)
 	device, converter := p.device, p.resampler
 	p.device, p.resampler, p.running = nil, nil, false
 	p.current = OutputDevice{}
@@ -311,8 +332,10 @@ func (p *Player) Stop() {
 	if state != nil {
 		starved, starvedBytes, dropped := state.ring.Stats()
 		slog.Info("audio playback stopped",
+			"played_ms", p.msOf(state.ring.Played()),
 			"starved_callbacks", starved, "silence_ms", p.msOf(starvedBytes),
 			"dropped_ms", p.msOf(dropped), "trimmed_ms", p.msOf(state.ring.Trimmed()),
+			"device_stopped", p.deviceStopped.Load(),
 			"freezes_removed", len(p.freeze.runStarts),
 			"freeze_muted_ms", p.freeze.Muted()*1000/int64(max(p.sourceRate, 1)))
 	}
@@ -532,6 +555,7 @@ func (p *Player) Buffered() int {
 // No UI, no allocation, no lock but the ring's own.
 
 func (p *Player) onPlayback(out, _ []byte, frames uint32) {
+	p.lastCallback.Store(time.Now().UnixNano())
 	if len(out) == 0 {
 		return
 	}
@@ -575,4 +599,46 @@ func (p *Player) onPlayback(out, _ []byte, frames uint32) {
 	if want < len(out) {
 		clear(out[want:])
 	}
+}
+
+// callbacks is what the device is opened with: a method of its own so a test
+// can see the stop notification is wired without opening hardware.
+func (p *Player) callbacks() malgo.DeviceCallbacks {
+	return malgo.DeviceCallbacks{Data: p.onPlayback, Stop: p.onDeviceStop}
+}
+
+// onDeviceStop is the device saying it has stopped. Called on the audio
+// library's thread; it only records the fact.
+//
+// The library sends it when Stop stops the device, and also when the device
+// stops by itself — unplugged, switched off, invalidated by the system. Only
+// the second is a fault.
+func (p *Player) onDeviceStop() {
+	if !p.closing.Load() {
+		p.deviceStopped.Store(true)
+	}
+}
+
+// Fault says why the open device is no longer playing, or "" while it is
+// playing or nothing is open.
+//
+// A device that goes away does not fail any call this player makes: Write
+// keeps filling the ring, the ring keeps dropping its oldest audio, and the
+// room hears nothing while the captions carry on. Before this, nothing
+// noticed until the session was stopped by hand. The window asks this on its
+// tick and reopens the output when it answers.
+//
+// Two signs, because the platforms differ in which they give: the library's
+// stop notification, and the device no longer asking for audio.
+func (p *Player) Fault(now time.Time) string {
+	if p.active.Load() == nil || p.closing.Load() {
+		return ""
+	}
+	if p.deviceStopped.Load() {
+		return "the output device stopped"
+	}
+	if idle := now.Sub(time.Unix(0, p.lastCallback.Load())); idle > PlayStallSeconds*time.Second {
+		return "the output device stopped asking for audio"
+	}
+	return ""
 }

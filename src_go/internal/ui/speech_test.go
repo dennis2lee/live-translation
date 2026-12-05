@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
@@ -28,6 +29,8 @@ type fakeSpeaker struct {
 	flushes      int
 	// calls is the order of SetVolume and Flush.
 	calls []string
+	// fault is what Fault answers.
+	fault string
 }
 
 func (f *fakeSpeaker) Start() (audio.OutputDevice, error) {
@@ -90,6 +93,19 @@ func (f *fakeSpeaker) speechCounts() (speech, resets int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.speechWrites, f.resets
+}
+
+// Fault reports the fault a test has set.
+func (f *fakeSpeaker) Fault(time.Time) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fault
+}
+
+func (f *fakeSpeaker) setFault(fault string) {
+	f.mu.Lock()
+	f.fault = fault
+	f.mu.Unlock()
 }
 
 func (f *fakeSpeaker) SetVolume(v float64) {

@@ -1981,3 +1981,73 @@ times are arrival times at the application, not the moment sound leaves the
 speaker. And with a local voice chosen under Output the speech is synthesised
 from each sentence once it has settled, so there the voice follows the
 captions whatever the drawing.
+
+## Captions but no voice, on a Windows PC (2026-12-04)
+
+Reported from a Windows PC running 1.16.1: since the day before, the
+translated voice was not heard at all while the captions kept coming. No log
+from that PC was available.
+
+**The service was not the cause.** A 30 s live Gemini session from the Mac
+(KO→EN, `gemini-3.5-live-translate-preview`, a `say -v Yuna` fixture) brought
+back 35.5 s of speech in 142 blobs, peaking at −2.3 dBFS, alongside 28 caption
+fragments. Nothing in 1.14.0–1.16.1 touched the speech path.
+
+**What the app could not see.** An audit of the path from the service to the
+device found three ways for the voice to fall silent for good while the
+captions continue, none of them shown on screen:
+
+- The output device stops by itself. The player opens even "System Default"
+  by explicit ID, which turns off miniaudio's rerouting on both CoreAudio and
+  WASAPI; a removed, invalidated or reformatted device then stops, and no Stop
+  callback was registered. Write kept filling the ring, the ring kept
+  dropping its oldest audio, and only the final `dropped_ms` recorded it.
+- The output device does not open at the start (another application holding
+  it, for example). A notice for six seconds, then never tried again.
+- A chosen local voice fails on every line — a SAPI voice removed by an
+  update, or PowerShell blocked — which went to the log only; or the
+  synthesizer hangs, which held the worker for the session with nothing
+  logged, since synthesis had no time limit.
+
+The audit drove the 1.16.1 player without a device at 8–384 kHz, mono and
+stereo, with speech and with input built to look like the freeze; the freeze
+gate, the pre-buffer, silence trimming, gain and the resampler never held the
+audio for more than 2.7 s. Mute is excluded: it blanks the captions too.
+
+**1.16.2.** The player records the device stopping by itself (malgo's Stop
+callback, told from our own Stop by a flag) and the time of every data
+callback; a device that stopped, or has not asked for audio for 3 s, is a
+fault. On every tick the window reopens a faulted device and retries one that
+would not open, waiting 1 s, doubling to 30 s, back to 1 s after 30 s of clean
+playing; the first tick after a gap of more than a second (the machine asleep)
+is not judged. A local voice that fails three lines in a row gives way to the
+model's voice for the session, and each line has 20 s to synthesize. Captions
+with no speech from the service for 20 s are said once. Each case puts a
+notice in the caption area and a line in the log; the stop line now carries
+`played_ms` and `device_stopped`. Also fixed on the way: a voice and a volume
+changed in one Apply kept the old volume, and a volume of 0% is now said at
+the start.
+
+**Red team (Fable, one round).** No deadlock, race or false fault on a
+healthy device: malgo holds its map lock only around lookups, and the stop
+notification touches atomics only, whether it runs on WASAPI's worker thread
+or inside CoreAudio's stop while the player's lock is held. On WASAPI an
+invalidated device most likely stops without the notification, so the 3 s
+stall is what catches it, and recovery takes about 4–5 s. Fixed from the
+review: the notices repeated for the whole session when a device would not
+open or kept dying (now once per streak, or when the reason changes); one
+caption handled a tick before its speech after a 20 s pause could raise the
+no-speech warning (now captions must have kept coming for 5 s with no speech
+since the first); a device was judged 100 ms after a wake (now after 3 s); a
+killed synthesizer could still hold its pipe (WaitDelay 2 s). 29 mutations of
+the new rules, all caught.
+
+**Later, from the field:** stopping and starting the session with 0 brought
+the voice back — a new session opens the output device afresh, which is what
+1.16.2 now does by itself.
+
+**Not verified:** none of it has run on Windows, and the device faults were
+driven through the code, not by unplugging hardware. On this Mac a real
+device played 5 s through the new player with no false fault and our own Stop
+was not taken for the device stopping. Which of the paths the reporting PC hit
+is still unknown; the next log from it will say.

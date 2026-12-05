@@ -71,6 +71,9 @@ func Synthesize(ctx context.Context, voice, text string) ([]byte, error) {
 		"--", text)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
+	// Killing the process on a timeout is not enough if a child of it still
+	// holds stderr open: Run would wait on the pipe for ever. This bounds it.
+	cmd.WaitDelay = waitDelay
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("tts: say: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}

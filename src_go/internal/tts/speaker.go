@@ -27,6 +27,8 @@ import (
 type Speaker struct {
 	out   func([]byte)
 	synth func(ctx context.Context, voice, text string) ([]byte, error)
+	// timeout is synthTimeout; a field so a test need not wait twenty seconds.
+	timeout time.Duration
 
 	mu     sync.Mutex
 	voice  string
@@ -40,6 +42,9 @@ type Speaker struct {
 	spoken  atomic.Int64
 	dropped atomic.Int64
 	failed  atomic.Int64
+	// streak is how many lines in a row have failed to synthesize. See
+	// Failing.
+	streak atomic.Int64
 
 	// gen counts Clears. A line remembers the generation it was taken in,
 	// and stops being sent the moment Clear moves it on.
@@ -57,6 +62,14 @@ const (
 	// twelve seconds of speech; past that a listener is not following a
 	// conversation any more, they are listening to a recording of one.
 	queueDepth = 3
+	// synthTimeout is the longest one line may take to synthesize. A line is
+	// rendered in well under two seconds, process start included (see
+	// Speaker); a synthesizer that has not answered in twenty has hung, and
+	// without a limit one hung PowerShell held the worker — and the voice —
+	// for the rest of the session, with nothing in the log.
+	synthTimeout = 20 * time.Second
+	// waitDelay is how long a killed synthesizer's pipes are waited on.
+	waitDelay = 2 * time.Second
 )
 
 // NewSpeaker starts the worker. out receives mono PCM16 at Rate, in blocks —
@@ -66,14 +79,19 @@ func NewSpeaker(voice string, out func([]byte)) *Speaker {
 }
 
 func newSpeakerWith(voice string, out func([]byte), synth func(context.Context, string, string) ([]byte, error)) *Speaker {
+	return newSpeakerTimed(voice, out, synth, synthTimeout)
+}
+
+func newSpeakerTimed(voice string, out func([]byte), synth func(context.Context, string, string) ([]byte, error), timeout time.Duration) *Speaker {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Speaker{
-		out:    out,
-		synth:  synth,
-		voice:  voice,
-		wake:   make(chan struct{}, 1),
-		cancel: cancel,
-		done:   make(chan struct{}),
+		out:     out,
+		synth:   synth,
+		timeout: timeout,
+		voice:   voice,
+		wake:    make(chan struct{}, 1),
+		cancel:  cancel,
+		done:    make(chan struct{}),
 	}
 	go s.run(ctx)
 	return s
@@ -166,7 +184,9 @@ func (s *Speaker) run(ctx context.Context) {
 				continue
 			}
 		}
-		pcm, err := s.synth(ctx, voice, text)
+		lineCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		pcm, err := s.synth(lineCtx, voice, text)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -174,9 +194,11 @@ func (s *Speaker) run(ctx context.Context) {
 			// Never fatal. A voice that has been uninstalled since it was
 			// chosen must not take the captions down with it.
 			s.failed.Add(1)
+			s.streak.Add(1)
 			slog.Warn("could not speak the translation", "voice", voice, "err", err)
 			continue
 		}
+		s.streak.Store(0)
 		if s.emit(ctx, pcm, gen) {
 			s.spoken.Add(1)
 		}
@@ -227,3 +249,9 @@ func (s *Speaker) emit(ctx context.Context, pcm []byte, gen int64) bool {
 	}
 	return true
 }
+
+// Failing is how many lines in a row could not be synthesized — zero once one
+// is. A voice uninstalled since it was chosen, or a synthesizer the system no
+// longer lets run, fails every line; the caller uses this to stop waiting on
+// it.
+func (s *Speaker) Failing() int { return int(s.streak.Load()) }

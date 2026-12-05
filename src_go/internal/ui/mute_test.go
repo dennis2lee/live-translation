@@ -355,15 +355,18 @@ func TestMuteNotices(t *testing.T) {
 
 // fakeVoice records what the window asks a local voice to do.
 type fakeVoice struct {
-	said   []string
-	clears int
+	said    []string
+	clears  int
+	failing int
+	name    string
 }
 
 func (f *fakeVoice) Say(text string) { f.said = append(f.said, text) }
 func (f *fakeVoice) SetVoice(string) {}
-func (f *fakeVoice) Voice() string   { return "" }
+func (f *fakeVoice) Voice() string   { return f.name }
 func (f *fakeVoice) Clear()          { f.clears++ }
 func (f *fakeVoice) Stop()           {}
+func (f *fakeVoice) Failing() int    { return f.failing }
 
 // Nothing said while muted is spoken — not during the mute, and not on the
 // unmute, when clearing the screen settles the half-sentence said while muted

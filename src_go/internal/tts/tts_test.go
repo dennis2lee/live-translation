@@ -473,3 +473,57 @@ func TestVoiceReportsWhatWasSet(t *testing.T) {
 		t.Errorf("Voice() = %q, want the model's voice back", got)
 	}
 }
+
+// Failing counts failures in a row, so the window can tell a voice that is
+// not working from one line the synthesizer choked on.
+func TestFailuresInARowAreCountedAndASuccessEndsThem(t *testing.T) {
+	var mu sync.Mutex
+	broken := true
+	synth := func(_ context.Context, _, _ string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if broken {
+			return nil, errors.New("no such voice")
+		}
+		return make([]byte, 2*Rate/100), nil
+	}
+	s := newSpeakerWith("Gone", func([]byte) {}, synth)
+	defer s.Stop()
+
+	for i := 1; i <= 3; i++ {
+		s.Say("line")
+		waitFor(t, func() bool { return s.Failing() == i }, "the failure to be counted in the streak")
+	}
+	mu.Lock()
+	broken = false
+	mu.Unlock()
+	s.Say("this one works")
+	waitFor(t, func() bool { return s.Failing() == 0 }, "a success to end the streak")
+}
+
+// A synthesizer that never answers — a hung PowerShell — is given up on and
+// counted as a failure, so the next line gets its turn and the window can see
+// the voice is not working. Before, it held the worker for the session.
+func TestAHungSynthesizerIsGivenUpOn(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	synth := func(ctx context.Context, _, _ string) ([]byte, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s := newSpeakerTimed("Stuck", func([]byte) {}, synth, 50*time.Millisecond)
+	defer s.Stop()
+
+	s.Say("first")
+	waitFor(t, func() bool { return s.Failing() == 1 }, "the hung line to time out")
+	s.Say("second")
+	waitFor(t, func() bool { return s.Failing() == 2 }, "the next line to be tried")
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 2 {
+		t.Errorf("synthesizer called %d times, want 2", calls)
+	}
+}
