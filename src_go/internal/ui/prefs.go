@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -24,6 +25,7 @@ import (
 	"github.com/dennis2lee/live-translation/src_go/internal/fonts"
 	"github.com/dennis2lee/live-translation/src_go/internal/logging"
 	"github.com/dennis2lee/live-translation/src_go/internal/netcheck"
+	"github.com/dennis2lee/live-translation/src_go/internal/netroute"
 	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
 	"github.com/dennis2lee/live-translation/src_go/internal/tts"
@@ -81,11 +83,15 @@ type prefsDialog struct {
 	toneButton   *widget.Button
 	toneStatus   *widget.Label
 
-	netResult    *widget.Label
-	netDetail    *widget.Label
-	runTest      *widget.Button
-	vocabSource  *widget.Entry
-	vocabCaption *widget.Entry
+	netResult *widget.Label
+	netDetail *widget.Label
+	runTest   *widget.Button
+	// adapterSelect picks the network adapter; adapterNames is the setting
+	// value behind each entry, "" first for the system's route.
+	adapterSelect *widget.Select
+	adapterNames  []string
+	vocabSource   *widget.Entry
+	vocabCaption  *widget.Entry
 	// words is the preset row above the two lists.
 	words *wordPresets
 	// tabs is the dialog's tab container, once show() has built it.
@@ -132,6 +138,10 @@ type prefsDialog struct {
 	lastPeak  float64
 	levelStop chan struct{}
 	netBusy   bool
+	// netTests and keyTests are the network and key tests running in the
+	// background, for a test to wait on.
+	netTests sync.WaitGroup
+	keyTests sync.WaitGroup
 
 	// tone is the dialog's own player for the output test, and toneStop ends
 	// the goroutine feeding it.
@@ -299,9 +309,9 @@ func (p *prefsDialog) close() {
 
 // --- tabs -----------------------------------------------------------------
 
-// testKeyFor is translator.TestKeyFor, indirected so a test can see which
-// provider a key is tested against without the network.
-var testKeyFor = translator.TestKeyFor
+// testKeyVia is translator.TestKeyVia, indirected so a test can see which
+// provider and which adapter a key is tested against without the network.
+var testKeyVia = translator.TestKeyVia
 
 // storedKeys reads every provider's entry in the encrypted store.
 func storedKeys() map[config.Provider]string {
@@ -729,6 +739,15 @@ func (p *prefsDialog) networkTab() fyne.CanvasObject {
 
 	p.runTest = widget.NewButton("Run Test", func() { p.runNetworkTest() })
 
+	names, labels := adapterChoices(p.working.NetworkAdapter, listAdapters(), routeAdapter())
+	p.adapterNames = names
+	p.adapterSelect = widget.NewSelect(labels, nil)
+	for i, n := range names {
+		if n == p.working.NetworkAdapter {
+			p.adapterSelect.SetSelectedIndex(i)
+		}
+	}
+
 	// Wrapping, like the two labels above. Without it this one sentence set the
 	// minimum width of the whole dialog to 720 px.
 	intro := widget.NewLabel(fmt.Sprintf(
@@ -737,6 +756,8 @@ func (p *prefsDialog) networkTab() fyne.CanvasObject {
 	intro.Wrapping = fyne.TextWrapWord
 
 	return container.NewVBox(
+		widget.NewLabelWithStyle("Network adapter", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		p.adapterSelect,
 		intro,
 		p.runTest,
 		widget.NewLabelWithStyle("Result", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -1150,6 +1171,7 @@ func (p *prefsDialog) collect() config.Settings {
 	if i := p.outputSelect.SelectedIndex(); i >= 0 && i < len(p.outputNames) {
 		s.OutputDeviceName = p.outputNames[i]
 	}
+	s.NetworkAdapter = p.selectedAdapter()
 	s.SpeakTranslation = p.speakAloud.Checked
 	s.SpeechVolume = p.speechVolume.Value
 	s.SilenceGate = p.silenceGate.Checked
@@ -1369,6 +1391,7 @@ func (p *prefsDialog) showFields(s config.Settings, f map[string]bool) {
 	}
 	pick("AudioDeviceName", p.deviceSelect, &p.deviceNames, s.AudioDeviceName)
 	pick("OutputDeviceName", p.outputSelect, &p.outputNames, s.OutputDeviceName)
+	pick("NetworkAdapter", p.adapterSelect, &p.adapterNames, s.NetworkAdapter)
 	check("SpeakTranslation", p.speakAloud, s.SpeakTranslation)
 	slider("SpeechVolume", p.speechVolume, s.SpeechVolume)
 	if (f["TargetLanguageCode"] || f["SpeechVoices"]) && p.voiceSelect != nil {
@@ -1454,21 +1477,36 @@ func (p *prefsDialog) testKey() {
 		p.keyStatus.SetText("No key to test.")
 		return
 	}
+	// Through the adapter picked on this tab, applied or not, like Run Test:
+	// a key that works on one connection and not another is worth knowing
+	// before a session.
+	adapter := p.selectedAdapter()
+	if missing := adapterNotConnected(adapter); missing != "" {
+		p.keyStatus.SetText(missing)
+		return
+	}
+	through := ""
+	if adapter != netroute.SystemDefault {
+		through = " (through " + adapter + ")"
+	}
+	dial := netroute.Default.DialerFor(adapter)
 	p.keyStatus.SetText("Testing…")
+	p.keyTests.Add(1)
 	go func() {
-		err := testKeyFor(string(pr), key)
+		defer p.keyTests.Done()
+		err := testKeyVia(string(pr), key, dial)
 		fyne.Do(func() {
 			if err != nil {
-				p.keyStatus.SetText("Key rejected: " + err.Error())
+				p.keyStatus.SetText("Key rejected" + through + ": " + err.Error())
 				return
 			}
 			if pr == config.ProviderOpenAI {
 				// The free check cannot see the balance; saying only
 				// "accepted" invites a surprise at the first session.
-				p.keyStatus.SetText("Key accepted. Credit balance is not checked.")
+				p.keyStatus.SetText("Key accepted" + through + ". Credit balance is not checked.")
 				return
 			}
-			p.keyStatus.SetText("Key accepted.")
+			p.keyStatus.SetText("Key accepted" + through + ".")
 		})
 	}()
 }
@@ -1478,20 +1516,32 @@ func (p *prefsDialog) runNetworkTest() {
 	if p.netBusy {
 		return
 	}
+	// Read here, on the UI goroutine: the select belongs to it.
+	provider := p.selectedProvider()
+	// The adapter picked here, applied or not: the test is how someone
+	// chooses between them. One that is not connected is said, not quietly
+	// swapped for the system's route and measured under its name.
+	adapter := p.selectedAdapter()
+	if missing := adapterNotConnected(adapter); missing != "" {
+		p.netResult.SetText(missing)
+		p.netDetail.SetText("")
+		return
+	}
+	through := "Through " + p.adapterSelect.Selected
 	p.netBusy = true
 	p.runTest.Disable()
 	p.netResult.SetText("Testing…")
-	p.netDetail.SetText("")
-	// Read here, on the UI goroutine: the select belongs to it.
-	provider := p.selectedProvider()
+	p.netDetail.SetText(through)
 
+	p.netTests.Add(1)
 	go func() {
-		report := netcheck.RunFor(string(provider))
+		defer p.netTests.Done()
+		report := runNetCheck(string(provider), netroute.Default.DialerFor(adapter), adapter)
 		fyne.Do(func() {
 			p.netBusy = false
 			p.runTest.Enable()
 			p.netResult.SetText(report.Verdict())
-			detail := ""
+			detail := through + "\n"
 			for _, line := range report.SummaryLines() {
 				detail += line + "\n"
 			}
@@ -2053,4 +2103,61 @@ func (p *prefsDialog) stopClassifierTest() {
 	if p.clsStatus != nil {
 		p.clsStatus.SetText("Not running.")
 	}
+}
+
+// The adapter table and the system's current route, indirected so the tests
+// need neither networksetup nor a network.
+var (
+	listAdapters = netroute.List
+	routeAdapter = netroute.RouteAdapter
+	runNetCheck  = netcheck.RunVia
+)
+
+// adapterChoices is the adapter dropdown: the system's route first, named by
+// the adapter it goes through now, then every adapter that can carry a
+// connection. A saved adapter that is not there now is kept, marked, so
+// opening Preferences and pressing Apply does not quietly drop the choice.
+func adapterChoices(saved string, adapters []netroute.Adapter, route string) (names, labels []string) {
+	system := "System default"
+	if route != "" {
+		system += " (" + route + ")"
+	}
+	names, labels = []string{netroute.SystemDefault}, []string{system}
+	found := saved == netroute.SystemDefault
+	for _, a := range adapters {
+		names = append(names, a.Name)
+		labels = append(labels, a.Label)
+		if a.Name == saved {
+			found = true
+		}
+	}
+	if !found {
+		names = append(names, saved)
+		labels = append(labels, saved+" — not connected")
+	}
+	return names, labels
+}
+
+// adapterNotConnected says so when adapter is chosen and not there; "" when
+// it is there, or is the system's route.
+func adapterNotConnected(adapter string) string {
+	if adapter == netroute.SystemDefault {
+		return ""
+	}
+	if _, ok := findAdapter(adapter); ok {
+		return ""
+	}
+	return adapter + " is not connected — choose another adapter, or System default."
+}
+
+// selectedAdapter is the adapter picked in the dropdown, or the working value
+// before the tab has been built.
+func (p *prefsDialog) selectedAdapter() string {
+	if p.adapterSelect == nil {
+		return p.working.NetworkAdapter
+	}
+	if i := p.adapterSelect.SelectedIndex(); i >= 0 && i < len(p.adapterNames) {
+		return p.adapterNames[i]
+	}
+	return p.working.NetworkAdapter
 }

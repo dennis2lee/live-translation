@@ -31,6 +31,11 @@ type fakeSpeaker struct {
 	calls []string
 	// fault is what Fault answers.
 	fault string
+	// device is what Start opened; deviceID, when set, makes it a distinct
+	// endpoint.
+	device   audio.OutputDevice
+	deviceID byte
+	opens    *audio.OutputDevice
 }
 
 func (f *fakeSpeaker) Start() (audio.OutputDevice, error) {
@@ -44,7 +49,21 @@ func (f *fakeSpeaker) Start() (audio.OutputDevice, error) {
 	if name == "" {
 		name = "Fake Default Output"
 	}
-	return audio.OutputDevice{Name: name, DefaultSampleRate: 48000, Channels: 2}, nil
+	f.device = audio.OutputDevice{Name: name, DefaultSampleRate: 48000, Channels: 2}
+	if f.deviceID != 0 {
+		f.device = audio.FakeOutputForTests(name, f.deviceID)
+	}
+	if f.opens != nil {
+		f.device = *f.opens
+	}
+	return f.device, nil
+}
+
+// Device is what Start opened.
+func (f *fakeSpeaker) Device() audio.OutputDevice {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.device
 }
 
 func (f *fakeSpeaker) Stop() {
@@ -139,12 +158,15 @@ type speakerFactory struct {
 	mu       sync.Mutex
 	built    []*fakeSpeaker
 	startErr error
+	// opens, when set, is the device the next players open, whatever they
+	// were asked for.
+	opens *audio.OutputDevice
 }
 
 func (s *speakerFactory) build(deviceName string, _ int) speaker {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := &fakeSpeaker{deviceName: deviceName, startErr: s.startErr}
+	f := &fakeSpeaker{deviceName: deviceName, startErr: s.startErr, opens: s.opens}
 	s.built = append(s.built, f)
 	return f
 }

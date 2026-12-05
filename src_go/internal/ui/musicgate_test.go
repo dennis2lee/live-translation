@@ -235,6 +235,10 @@ func TestTheSettingsThatNeedAFreshSession(t *testing.T) {
 			s.VocabularySource = "새 단어"
 			return s
 		},
+		"network adapter": func(s config.Settings) config.Settings {
+			s.NetworkAdapter = "Ethernet 2"
+			return s
+		},
 	} {
 		if !sessionNeedsRestart(base, change(base)) {
 			t.Errorf("%s changed without asking for a fresh session", name)

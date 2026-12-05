@@ -20,6 +20,14 @@ import (
 // throw most of that utterance away. So the PCM goes out in blocks, no
 // further ahead of realtime than leadMS.
 //
+// Lookahead. The next line is synthesized while this one plays. Windows
+// starts a PowerShell for every line, and a line was only synthesized once
+// the one before had been handed over — when 0.8 s of it was left to play —
+// so any synthesis slower than that left a gap at every line boundary: with
+// a speaker who never pauses, the voice broke up at every sentence (1.17).
+// One line ahead and no more, so the backlog rule below still decides what is
+// dropped.
+//
 // Backlog. If translation outruns speech — a fast speaker, a long queue — the
 // right thing to discard is the oldest line, not the newest. That is playRing's
 // rule and it is the same rule for the same reason: a listener wants to hear
@@ -49,6 +57,20 @@ type Speaker struct {
 	// gen counts Clears. A line remembers the generation it was taken in,
 	// and stops being sent the moment Clear moves it on.
 	gen atomic.Int64
+
+	// What the log needs to tell a slow synthesizer from a slow network:
+	// how long lines took to synthesize, and the lines that were not ready
+	// when the one before had finished playing — a gap heard mid-speech.
+	synthLines, synthNanos, synthMax atomic.Int64
+	late, lateNanos                  atomic.Int64
+}
+
+// rendered is a synthesized line on its way to the player.
+type rendered struct {
+	pcm []byte
+	gen int64
+	// started is when its synthesis began.
+	started time.Time
 }
 
 const (
@@ -122,8 +144,9 @@ func (s *Speaker) Say(text string) {
 	}
 }
 
-// SetVoice changes the voice for the next utterance. The one being spoken
-// finishes in the old voice rather than being cut off mid-word.
+// SetVoice changes the voice for the lines not yet synthesized. The one being
+// spoken, and the one synthesized behind it, finish in the old voice rather
+// than being cut off mid-word.
 func (s *Speaker) SetVoice(voice string) {
 	s.mu.Lock()
 	s.voice = voice
@@ -172,8 +195,74 @@ func (s *Speaker) Stats() (spoken, dropped, failed int64) {
 	return s.spoken.Load(), s.dropped.Load(), s.failed.Load()
 }
 
+// Timing reports how long synthesis took, on average and at most, and how
+// many lines were late — not ready when the line before had finished — with
+// the silence that left.
+func (s *Speaker) Timing() (avg, worst time.Duration, late int64, gap time.Duration) {
+	if n := s.synthLines.Load(); n > 0 {
+		avg = time.Duration(s.synthNanos.Load() / n)
+	}
+	return avg, time.Duration(s.synthMax.Load()), s.late.Load(), time.Duration(s.lateNanos.Load())
+}
+
+// run plays what render synthesizes, one line behind it.
 func (s *Speaker) run(ctx context.Context) {
 	defer close(s.done)
+	// Unbuffered: render hands a line over only once the one before has been
+	// sent, so it is never more than one line ahead.
+	ready := make(chan rendered)
+	renderDone := make(chan struct{})
+	go func() {
+		defer close(renderDone)
+		s.render(ctx, ready)
+	}()
+	defer func() { <-renderDone }()
+
+	// audioEnd is when what has been sent will have finished playing, in
+	// generation audioGen. A Clear flushes what was sent, so a line of a new
+	// generation follows nothing.
+	var audioEnd time.Time
+	var audioGen int64
+	for {
+		var r rendered
+		select {
+		case <-ctx.Done():
+			return
+		case r = <-ready:
+		}
+		if r.gen != s.gen.Load() {
+			continue // cleared while it was being synthesized
+		}
+		if r.gen != audioGen {
+			audioEnd, audioGen = time.Time{}, r.gen
+		}
+		now := time.Now()
+		if !audioEnd.IsZero() && now.After(audioEnd) && r.started.Before(audioEnd) {
+			// Asked for before the last line ran out, and not ready when it
+			// did: silence in the middle of speech.
+			if s.late.Add(1) == 1 {
+				slog.Warn("the local voice could not keep up — a line was not ready in time",
+					"silence_ms", now.Sub(audioEnd).Milliseconds(),
+					"synth_ms", now.Sub(r.started).Milliseconds())
+			}
+			s.lateNanos.Add(int64(now.Sub(audioEnd)))
+		}
+		audioEnd = later(now, audioEnd).Add(time.Duration(len(r.pcm)) * time.Second / time.Duration(Rate*2))
+		if s.emit(ctx, r.pcm, r.gen) {
+			s.spoken.Add(1)
+		}
+	}
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// render synthesizes queued lines in order and hands each to run.
+func (s *Speaker) render(ctx context.Context, ready chan<- rendered) {
 	for {
 		text, voice, gen, ok := s.next()
 		if !ok {
@@ -184,6 +273,7 @@ func (s *Speaker) run(ctx context.Context) {
 				continue
 			}
 		}
+		started := time.Now()
 		lineCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		pcm, err := s.synth(lineCtx, voice, text)
 		cancel()
@@ -199,8 +289,19 @@ func (s *Speaker) run(ctx context.Context) {
 			continue
 		}
 		s.streak.Store(0)
-		if s.emit(ctx, pcm, gen) {
-			s.spoken.Add(1)
+		took := time.Since(started)
+		s.synthLines.Add(1)
+		s.synthNanos.Add(int64(took))
+		for {
+			worst := s.synthMax.Load()
+			if int64(took) <= worst || s.synthMax.CompareAndSwap(worst, int64(took)) {
+				break
+			}
+		}
+		select {
+		case ready <- rendered{pcm: pcm, gen: gen, started: started}:
+		case <-ctx.Done():
+			return
 		}
 	}
 }

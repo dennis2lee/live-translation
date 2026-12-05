@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
+	"github.com/dennis2lee/live-translation/src_go/internal/config"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
 )
 
@@ -272,11 +273,32 @@ func TestStartingAtZeroVolumeIsSaid(t *testing.T) {
 	}
 }
 
-// Captions with no speech from the service for twenty seconds is said once —
-// nothing here can fix that, but it should not look like a broken speaker —
-// and said again only after speech has come back in between.
-func TestCaptionsWithoutSpeechAreSaidOnce(t *testing.T) {
+// reconnectsCounted stands in for the translator a reconnect builds, and
+// counts the builds.
+func reconnectsCounted(t *testing.T, w *Window) *int {
+	t.Helper()
+	t.Cleanup(config.SetEnvForTests(func(name string) string {
+		if name == "GEMINI_API_KEY" {
+			return "AIza-test-key-not-real"
+		}
+		return ""
+	}))
+	builds := 0
+	w.buildTranslator = func(*audio.Ring, string) (*translator.Translator, error) {
+		builds++
+		return nil, errors.New("no network in tests")
+	}
+	return &builds
+}
+
+// Captions with no speech from the service for twenty seconds reconnect the
+// session — pressing 0 was what brought the voice back in the field. If the
+// new session sends no speech either, that is said once, and said again only
+// after speech has come back in between; it does not reconnect again within
+// noSpeechRestartEvery.
+func TestCaptionsWithoutSpeechReconnectThenAreSaidOnce(t *testing.T) {
 	w, _ := speakingWindow(t)
+	builds := reconnectsCounted(t, w)
 	w.startPlayer()
 	start := time.Now()
 	w.speech.since = start
@@ -291,21 +313,37 @@ func TestCaptionsWithoutSpeechAreSaidOnce(t *testing.T) {
 	for at := time.Second; at < noSpeechSeconds; at += time.Second {
 		caption(start.Add(at))
 	}
-	if w.speech.warnedNoSpeech {
-		t.Fatal("warned before twenty seconds")
+	if *builds != 0 || w.notice != "" {
+		t.Fatalf("acted before twenty seconds: %d reconnects, notice %q", *builds, w.notice)
 	}
-	caption(start.Add(noSpeechSeconds + time.Second))
+	restart := start.Add(noSpeechSeconds + time.Second)
+	caption(restart)
+	if *builds != 1 || !strings.Contains(w.notice, "reconnecting") || w.speech.warnedNoSpeech {
+		t.Fatalf("not reconnected after twenty seconds: %d reconnects, notice %q", *builds, w.notice)
+	}
+	w.state = translator.StateRunning // the reconnect worked, and still no speech
+
+	for at := time.Second; at < noSpeechSeconds; at += time.Second {
+		caption(restart.Add(at))
+	}
+	if w.speech.warnedNoSpeech {
+		t.Fatal("the new session was not given its own twenty seconds")
+	}
+	caption(restart.Add(noSpeechSeconds + time.Second))
+	if *builds != 1 {
+		t.Errorf("reconnected again within %v", noSpeechRestartEvery)
+	}
 	if !w.speech.warnedNoSpeech || !strings.Contains(w.notice, "sending no speech") {
-		t.Fatalf("not warned after twenty seconds: notice %q", w.notice)
+		t.Fatalf("not warned after the reconnect brought nothing: notice %q", w.notice)
 	}
 	w.notice = ""
-	caption(start.Add(noSpeechSeconds + 2*time.Second))
+	caption(restart.Add(noSpeechSeconds + 2*time.Second))
 	if w.notice != "" {
 		t.Errorf("warned twice: %q", w.notice)
 	}
 
 	// Speech comes back, then stops again.
-	back := start.Add(noSpeechSeconds + 3*time.Second)
+	back := restart.Add(noSpeechSeconds + 3*time.Second)
 	w.audioAt.Store(back.UnixNano())
 	caption(back.Add(time.Second))
 	if w.speech.warnedNoSpeech {
@@ -314,8 +352,37 @@ func TestCaptionsWithoutSpeechAreSaidOnce(t *testing.T) {
 	for at := 2 * time.Second; at <= noSpeechSeconds+time.Second; at += time.Second {
 		caption(back.Add(at))
 	}
-	if !w.speech.warnedNoSpeech {
-		t.Error("not warned again after speech stopped again")
+	if !w.speech.warnedNoSpeech || *builds != 1 {
+		t.Errorf("after speech stopped again: warned %v, %d reconnects", w.speech.warnedNoSpeech, *builds)
+	}
+}
+
+// After noSpeechRestartEvery, captions without speech reconnect again.
+func TestALaterLossOfSpeechReconnectsAgain(t *testing.T) {
+	w, _ := speakingWindow(t)
+	builds := reconnectsCounted(t, w)
+	w.startPlayer()
+	start := time.Now()
+	w.audioAt.Store(0)
+	lose := func(from time.Time) {
+		w.speech.since = from
+		for at := time.Second; at <= noSpeechSeconds+time.Second; at += time.Second {
+			now := from.Add(at)
+			w.speech.noteCaption(now, time.Unix(0, w.audioAt.Load()))
+			w.speech.lastTick = now.Add(-tickInterval)
+			w.checkSpeech(now)
+		}
+		w.state = translator.StateRunning
+	}
+	lose(start)
+	lose(start.Add(time.Minute))
+	if *builds != 1 {
+		t.Fatalf("%d reconnects within %v, want 1", *builds, noSpeechRestartEvery)
+	}
+	w.audioAt.Store(start.Add(2 * time.Minute).UnixNano())
+	lose(start.Add(noSpeechRestartEvery + time.Minute))
+	if *builds != 2 {
+		t.Errorf("%d reconnects after %v, want 2", *builds, noSpeechRestartEvery)
 	}
 }
 
@@ -462,5 +529,133 @@ func TestSpeechIsNotedEvenWhenALocalVoiceSpeaks(t *testing.T) {
 	w.speakAudio([]byte{1, 2})
 	if w.audioAt.Load() == 0 {
 		t.Error("speech from the service went unnoted with a local voice on")
+	}
+}
+
+// The system's default output moving elsewhere mid-session — a headset
+// plugged in, a display woken — used to leave the voice playing to the old
+// device, with nothing stopped and so nothing noticed, until the session was
+// restarted. Now the device is compared every outputCheckEvery and reopened.
+func TestAMovedDefaultOutputIsFollowed(t *testing.T) {
+	w, factory := speakingWindow(t)
+	w.startPlayer()
+	first := factory.last()
+	playing := first.Device()
+
+	var asked []string
+	now := playing
+	currentOutput = func(name string) (audio.OutputDevice, error) {
+		asked = append(asked, name)
+		return now, nil
+	}
+	tick := time.Now()
+	w.checkSpeech(tick)
+	if factory.count() != 1 {
+		t.Fatal("the device playing was reopened for being itself")
+	}
+
+	now = audio.FakeOutputForTests("USB Headset", 7)
+	factory.opens = &now
+	w.checkSpeech(tick.Add(time.Second))
+	if factory.count() != 1 {
+		t.Error("checked again within outputCheckEvery")
+	}
+	w.checkSpeech(tick.Add(outputCheckEvery))
+	if _, stops := first.counts(); stops != 1 || factory.count() != 2 {
+		t.Fatalf("not reopened when the default moved: %d stops, %d players", stops, factory.count())
+	}
+	if !strings.Contains(w.notice, "Speaking through") {
+		t.Errorf("notice %q", w.notice)
+	}
+	if len(asked) != 2 || asked[0] != "" {
+		t.Errorf("asked for %q, want the setting (system default) twice", asked)
+	}
+}
+
+// A comparison that comes back after the setting changed is about a device
+// nobody asked for any more, and is dropped; one that failed is logged, and
+// changes nothing.
+func TestAStaleOutputCheckIsIgnored(t *testing.T) {
+	w, factory := speakingWindow(t)
+	w.startPlayer()
+	w.settings.OutputDeviceName = "Speakers"
+	w.outputChecked(time.Now(), "", audio.FakeOutputForTests("USB Headset", 7), nil)
+	if factory.count() != 1 {
+		t.Error("a stale comparison reopened the device")
+	}
+	w.outputChecked(time.Now(), "Speakers", audio.OutputDevice{}, errors.New("no devices"))
+	if factory.count() != 1 || !w.speech.outputCheckFailed {
+		t.Errorf("a failed listing: %d players, logged %v", factory.count(), w.speech.outputCheckFailed)
+	}
+}
+
+// A reopen that does not land on the device listed as current — the list
+// and the open disagreeing about which is which — would reopen every
+// outputCheckEvery for ever, a gap in the voice each time. It is done once,
+// and the following stops for the session.
+func TestAReopenThatMissesStopsTheFollowing(t *testing.T) {
+	w, factory := speakingWindow(t)
+	w.startPlayer()
+	listed := audio.FakeOutputForTests("USB Headset", 7)
+	currentOutput = func(string) (audio.OutputDevice, error) { return listed, nil }
+	tick := time.Now()
+	for i := range 10 {
+		at := tick.Add(time.Duration(i) * outputCheckEvery)
+		w.speech.lastTick = at.Add(-tickInterval)
+		w.checkSpeech(at)
+	}
+	if factory.count() != 2 || !w.speech.followOff {
+		t.Errorf("%d players and following %v, want one reopen and then none", factory.count(), !w.speech.followOff)
+	}
+	if strings.Contains(w.notice, "Speaking through") {
+		t.Errorf("claimed a device it is not on: %q", w.notice)
+	}
+}
+
+// A default that keeps moving is followed followLimit times in a minute, and
+// then not at all for the session.
+func TestARestlessDefaultIsFollowedOnlySoOften(t *testing.T) {
+	w, factory := speakingWindow(t)
+	w.startPlayer()
+	var id byte = 10
+	currentOutput = func(string) (audio.OutputDevice, error) {
+		id++
+		d := audio.FakeOutputForTests("Moving", id)
+		factory.opens = &d
+		return d, nil
+	}
+	tick := time.Now()
+	for i := range 10 {
+		at := tick.Add(time.Duration(i) * outputCheckEvery)
+		w.speech.lastTick = at.Add(-tickInterval)
+		w.checkSpeech(at)
+	}
+	if reopens := factory.count() - 1; reopens != followLimit || !w.speech.followOff {
+		t.Errorf("%d reopens in %v, following %v; want %d and then none",
+			reopens, 10*outputCheckEvery, !w.speech.followOff, followLimit)
+	}
+}
+
+// The limit is per minute: a default that moved three times an hour ago is
+// followed when it moves again.
+func TestTheFollowLimitIsPerMinute(t *testing.T) {
+	w, factory := speakingWindow(t)
+	w.startPlayer()
+	var id byte = 10
+	move := func(at time.Time) {
+		id++
+		d := audio.FakeOutputForTests("Moving", id)
+		factory.opens = &d
+		currentOutput = func(string) (audio.OutputDevice, error) { return d, nil }
+		w.speech.lastTick = at.Add(-tickInterval)
+		w.checkSpeech(at)
+	}
+	tick := time.Now()
+	for i := range followLimit {
+		move(tick.Add(time.Duration(i) * outputCheckEvery))
+	}
+	move(tick.Add(time.Minute + 10*time.Second))
+	if reopens := factory.count() - 1; reopens != followLimit+1 || w.speech.followOff {
+		t.Errorf("%d reopens, following %v; want %d and still following", reopens, !w.speech.followOff, followLimit+1)
 	}
 }

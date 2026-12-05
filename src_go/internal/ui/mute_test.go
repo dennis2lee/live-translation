@@ -32,23 +32,29 @@ func TestMuteSilencesThePlayer(t *testing.T) {
 	}
 }
 
-// Mute is a gain change, not a device change. Reopening an output device takes
-// long enough to clip the first word back.
-func TestMuteDoesNotCloseTheDevice(t *testing.T) {
+// Muting opens the output device afresh, while nothing can be heard: a device
+// gone quiet in a way nothing can see is back by the unmute (1.17; pressing m
+// twice used to change nothing). Unmuting does not reopen — that would clip
+// the first word back.
+func TestMuteReopensTheDeviceAndUnmuteDoesNot(t *testing.T) {
 	w, factory := speakingWindow(t)
 	w.startPlayer()
-	player := factory.last()
+	first := factory.last()
 
 	w.ToggleMute()
+	if _, stops := first.counts(); stops != 1 {
+		t.Errorf("the old device was stopped %d times on mute, want 1", stops)
+	}
+	if factory.count() != 2 || w.player.Load() == nil {
+		t.Fatalf("built %d players and kept %v, want a fresh one playing", factory.count(), w.player.Load() != nil)
+	}
+	if got := lastVolume(t, factory.last()); got != 0 {
+		t.Errorf("the reopened device plays at %v while muted", got)
+	}
 
-	if _, stops := player.counts(); stops != 0 {
-		t.Errorf("Stop called %d times on mute, want 0", stops)
-	}
-	if w.player.Load() == nil {
-		t.Error("mute dropped the player")
-	}
-	if factory.count() != 1 {
-		t.Errorf("built %d players, want 1 — mute must not reopen", factory.count())
+	w.ToggleMute()
+	if factory.count() != 2 {
+		t.Errorf("unmute reopened the device: %d players built", factory.count())
 	}
 }
 
@@ -64,7 +70,9 @@ func TestPressingMTwiceRestoresTheVolume(t *testing.T) {
 	if w.muted {
 		t.Error("the second m did not unmute")
 	}
-	if got := lastVolume(t, player); got != 0.6 {
+	// The device was reopened on mute; the volume is the new one's.
+	_ = player
+	if got := lastVolume(t, factory.last()); got != 0.6 {
 		t.Errorf("gain after unmute = %v, want the settings volume 0.6", got)
 	}
 }
@@ -89,8 +97,8 @@ func TestAPlayerStartedWhileMutedIsSilent(t *testing.T) {
 func TestMovingTheVolumeWhileMutedStaysSilent(t *testing.T) {
 	w, factory := speakingWindow(t)
 	w.startPlayer()
-	player := factory.last()
 	w.ToggleMute()
+	player := factory.last() // muting reopened the device
 
 	next := w.settings
 	next.SpeechVolume = 0.3
@@ -330,13 +338,18 @@ func TestTurningSpeechOffKeepsTheMute(t *testing.T) {
 func TestMuteFlushesThePlayer(t *testing.T) {
 	w, factory := speakingWindow(t)
 	w.startPlayer()
+	before := factory.last()
 	w.ToggleMute()
 	w.ToggleMute()
-	p := factory.last()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.flushes != 2 {
-		t.Errorf("%d flushes for a mute and an unmute, want 2", p.flushes)
+	// The mute's flush on the device that was playing, the unmute's on the
+	// one muting reopened.
+	after := factory.last()
+	before.mu.Lock()
+	after.mu.Lock()
+	defer before.mu.Unlock()
+	defer after.mu.Unlock()
+	if before == after || before.flushes != 1 || after.flushes != 1 {
+		t.Errorf("flushes %d then %d for a mute and an unmute, want one each", before.flushes, after.flushes)
 	}
 }
 
@@ -407,11 +420,19 @@ func TestMuteOrdersVolumeAndFlushByDirection(t *testing.T) {
 	p.calls = nil
 	p.mu.Unlock()
 	w.ToggleMute()
+	q := factory.last() // muting reopened the device, silent from the start
+	q.mu.Lock()
+	q.calls = nil
+	q.mu.Unlock()
 	w.ToggleMute()
 	p.mu.Lock()
+	q.mu.Lock()
 	defer p.mu.Unlock()
-	want := []string{"volume", "flush", "flush", "volume"}
-	if strings.Join(p.calls, ",") != strings.Join(want, ",") {
-		t.Errorf("calls %v, want %v", p.calls, want)
+	defer q.mu.Unlock()
+	if got := strings.Join(p.calls, ","); got != "volume,flush" {
+		t.Errorf("mute: calls %v, want volume then flush", p.calls)
+	}
+	if got := strings.Join(q.calls, ","); got != "flush,volume" {
+		t.Errorf("unmute: calls %v, want flush then volume", q.calls)
 	}
 }

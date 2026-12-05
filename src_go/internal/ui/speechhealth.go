@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"time"
 
+	"fyne.io/fyne/v2"
+
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
 )
@@ -32,6 +34,24 @@ const (
 	// silence included, and OpenAI sends it with every translation; twenty
 	// seconds of captions and nothing to hear is the service, not the room.
 	noSpeechSeconds = 20 * time.Second
+	// noSpeechRestartEvery is how often captions without speech may reconnect
+	// the session by themselves. Once is what pressing 0 did in the field,
+	// and it brought the voice back; more often than this, a service that
+	// has stopped speaking for good would have the captions stutter all
+	// session for nothing.
+	noSpeechRestartEvery = 5 * time.Minute
+	// outputCheckEvery is how often a session compares the device it plays
+	// on with the one it would open now. Opened by its ID, a device keeps
+	// playing after the system's default has moved elsewhere — to a headset
+	// plugged in, a display woken, a remote session — and nothing stops, so
+	// nothing else here notices: the voice simply goes somewhere nobody is
+	// listening until the session is restarted.
+	outputCheckEvery = 2 * time.Second
+	// followLimit is how many times a minute the session may reopen its
+	// device to follow the default. Each reopen is a gap in the voice; a
+	// system whose default keeps changing, or that lists one device and
+	// opens another, would otherwise chop the voice every outputCheckEvery.
+	followLimit = 3
 	// tickGap is a pause between ticks that means the process was suspended —
 	// the machine asleep, say. The device was silent through it too, and that
 	// is not a fault.
@@ -55,15 +75,29 @@ type speechWatch struct {
 	// lastOpenErr is the reason the device last would not open, so the
 	// notice is repeated only when the reason changes.
 	lastOpenErr string
+	// outputCheckAt is when the device is next compared with the one the
+	// setting would open now; checkingOutput is set while a comparison is
+	// out.
+	outputCheckAt  time.Time
+	checkingOutput bool
+	// follows counts reopens to follow the default since followsFrom, for
+	// followLimit. followOff ends the following for the session, and
+	// outputCheckFailed is set once a failed comparison has been logged.
+	follows           int
+	followsFrom       time.Time
+	followOff         bool
+	outputCheckFailed bool
 
 	// since is when the session started; textAt when a caption last arrived,
 	// and textRun when the captions arriving since the last speech began.
 	// warnedNoSpeech is set while the screen has said the service sends no
-	// speech, and cleared when speech comes back.
+	// speech, and cleared when speech comes back. restartedAt is when the
+	// session last reconnected for it.
 	since          time.Time
 	textAt         time.Time
 	textRun        time.Time
 	warnedNoSpeech bool
+	restartedAt    time.Time
 }
 
 // noteCaption records a caption arriving. lastSpeech is when the service last
@@ -108,9 +142,9 @@ func retryDelay(n int) time.Duration {
 // Now a stopped device is reopened, a device that would not open is tried
 // again, and a voice that keeps failing gives way to the model's own — each
 // with a notice in the caption area, so the room is not left wondering. And
-// if the captions come with no speech from the service at all, that is said
-// too: nothing here can fix it, but it is the one cause that would otherwise
-// look exactly like all the others.
+// if the captions come with no speech from the service at all, the session
+// is reconnected, once in a while, and said: it is the one cause that would
+// otherwise look exactly like all the others.
 func (w *Window) checkSpeech(now time.Time) {
 	suspended := !w.speech.lastTick.IsZero() && now.Sub(w.speech.lastTick) > tickGap
 	w.speech.lastTick = now
@@ -152,6 +186,7 @@ func (w *Window) checkSpeech(now time.Time) {
 		if w.speech.retries > 0 && now.Sub(w.speech.openedAt) >= speechSettled {
 			w.speech.retries = 0
 		}
+		w.checkOutputDevice(now)
 		return
 	}
 	slog.Warn("translated speech stopped — reopening the output device",
@@ -170,9 +205,12 @@ func (w *Window) checkSpeech(now time.Time) {
 	// takes to come back after being re-plugged.
 }
 
-// checkSpeechArrives says so when captions keep coming and the service has
-// sent no speech for noSpeechSeconds. Said once, in the log and on screen,
-// and again only after speech has come back in between.
+// checkSpeechArrives acts when captions keep coming and the service has sent
+// no speech for noSpeechSeconds. The first time in noSpeechRestartEvery it
+// reconnects the session — what pressing 0 did in the field, the one thing
+// that brought the voice back. Otherwise it says so, once,
+// in the log and on screen, and again only after speech has come back in
+// between.
 func (w *Window) checkSpeechArrives(now time.Time) {
 	last := time.Unix(0, w.audioAt.Load())
 	if w.speech.since.After(last) {
@@ -190,9 +228,93 @@ func (w *Window) checkSpeechArrives(now time.Time) {
 	if !captioning || now.Sub(last) < noSpeechSeconds {
 		return
 	}
+	silent := now.Sub(last).Round(time.Second).Seconds()
+	if w.speech.restartedAt.IsZero() || now.Sub(w.speech.restartedAt) >= noSpeechRestartEvery {
+		slog.Warn("captions are arriving but the service is sending no speech — reconnecting",
+			"seconds_without_speech", silent, "provider", w.settings.Provider)
+		w.showNotice("The service stopped sending speech — reconnecting")
+		w.speech.restartedAt = now
+		w.restartTranslator()
+		// The new session gets its own noSpeechSeconds.
+		w.speech.since = now
+		w.speech.textRun = time.Time{}
+		return
+	}
 	w.speech.warnedNoSpeech = true
 	slog.Warn("captions are arriving but the service is sending no speech",
-		"seconds_without_speech", now.Sub(last).Round(time.Second).Seconds(),
-		"provider", w.settings.Provider)
+		"seconds_without_speech", silent, "provider", w.settings.Provider,
+		"reconnected_seconds_ago", now.Sub(w.speech.restartedAt).Round(time.Second).Seconds())
 	w.showNotice("Captions are arriving but the service is sending no speech")
+	return
 }
+
+// checkOutputDevice asks, off the UI goroutine, which device the setting
+// would open now, and reopens the player when it is not the one playing.
+// Listing the devices is cheap — under a millisecond on a Mac — but it is a
+// call into the system's audio service, which is the one thing that may be
+// in trouble when this matters.
+func (w *Window) checkOutputDevice(now time.Time) {
+	if w.speech.followOff || w.speech.checkingOutput || now.Before(w.speech.outputCheckAt) {
+		return
+	}
+	w.speech.outputCheckAt = now.Add(outputCheckEvery)
+	w.speech.checkingOutput = true
+	name := w.settings.OutputDeviceName
+	w.background(func() {
+		cur, err := currentOutput(name)
+		fyne.Do(func() { w.outputChecked(now, name, cur, err) })
+	})
+}
+
+// outputChecked reopens the player on cur when it is not the device playing.
+//
+// Braked two ways, because a reopen is a gap in the voice and a loop of them
+// would chop it worse than anything this is here to fix: a reopen that does
+// not land on cur — the list and the open disagreeing about which device is
+// which — ends the following for the session, and so does a default that
+// moves more than followLimit times in a minute.
+func (w *Window) outputChecked(now time.Time, name string, cur audio.OutputDevice, err error) {
+	w.speech.checkingOutput = false
+	ref := w.player.Load()
+	if ref == nil || w.shuttingDown.Load() || name != w.settings.OutputDeviceName {
+		return
+	}
+	if err != nil {
+		if !w.speech.outputCheckFailed {
+			w.speech.outputCheckFailed = true
+			slog.Warn("could not tell which output device is current", "err", err)
+		}
+		return
+	}
+	was := ref.Device()
+	if cur.Same(was) {
+		return
+	}
+	if now.Sub(w.speech.followsFrom) >= time.Minute {
+		w.speech.follows, w.speech.followsFrom = 0, now
+	}
+	if w.speech.follows >= followLimit {
+		w.speech.followOff = true
+		slog.Warn("the output device keeps changing — no longer following it this session",
+			"playing", was.Name, "now", cur.Name, "reopens_this_minute", w.speech.follows)
+		return
+	}
+	w.speech.follows++
+	slog.Warn("the output device changed under the session — reopening",
+		"playing", was.Name, "now", cur.Name, "setting", w.settings.OutputDeviceName)
+	w.reopenOutput("device changed")
+	p := w.player.Load()
+	if p == nil {
+		return // would not open: the retries take it from here
+	}
+	if !p.Device().Same(cur) {
+		w.speech.followOff = true
+		slog.Warn("the device opened is not the one listed as current — no longer following it this session",
+			"listed", cur.Name, "opened", p.Device().Name)
+		return
+	}
+	w.showNotice("Speaking through " + p.Device().Name)
+}
+
+// currentOutput is audio.CurrentOutput, indirected for the tests.
+var currentOutput = audio.CurrentOutput

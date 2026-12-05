@@ -2051,3 +2051,159 @@ driven through the code, not by unplugging hardware. On this Mac a real
 device played 5 s through the new player with no false fault and our own Stop
 was not taken for the device stopping. Which of the paths the reporting PC hit
 is still unknown; the next log from it will say.
+
+## One network adapter for the translation, of several (2026-12-04)
+
+**Asked:** the PC running the sessions has several active adapters, and the
+translation should go out through a chosen one.
+
+**Built (1.17.0):** Preferences → API → Network adapter, saved as
+`network_adapter` ("" is the system's route). Every connection the
+translation makes goes through one router: the Gemini SDK's live socket
+(it dials with gorilla's global `DefaultDialer`, so its `NetDialContext` is
+set at start), the OpenAI socket (its own dialer, given the router), and
+everything on `http.DefaultTransport`. The network test builds its own
+client and dials through the adapter *picked*, applied or not, so adapters
+can be compared before choosing. A connection through an adapter binds its
+source address and names the interface on the socket: `IP_UNICAST_IF` /
+`IPV6_UNICAST_IF` on Windows (the IPv4 index in network byte order),
+`IP_BOUND_IF` / `IPV6_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux. Name
+lookups stay with the system's resolver. A chosen adapter that is missing
+falls back to the system's route, logged once and said on screen when a
+session starts; one that is present but cannot reach the service fails the
+connection — the choice is not silently overridden. Changing it during a
+session reconnects the session.
+
+**Measured on this Mac (one adapter, Wi-Fi en1):** with the system's route
+the Gemini host was reached over IPv6; through en1, over IPv4 from
+192.168.1.81, for HTTP and for the SDK's websocket alike, and the network
+test ran through it (33 ms median, 15 Mbit/s up). An absent adapter name
+fell back with one warning. `IP_BOUND_IF` read back from a live socket is
+en1's index. On macOS the bound interface already chooses the source
+address, so binding the address as well changes nothing here; it is what
+selects the adapter on Windows, under the strong host model.
+
+**Red team (Fable).** Found the Windows options, byte order, interface
+index and flags correct by reading Go's and Windows' sources; the Gemini SDK
+(genai 1.71.0) does dial through `DefaultDialer`, and the key test and the
+model download ride `http.DefaultTransport`. Fixed from the review: a
+refused `IP_UNICAST_IF` is now logged and the bound address carries the
+connection, rather than failing every session; destinations on this machine
+(a local proxy) are dialled the ordinary way; the Preferences tests no
+longer measure the system's route under the name of an adapter that is not
+connected; an adapter lost mid-session is said on screen and re-armed when
+it comes back; at most two addresses per family, 6 s each; the network test
+closes its connections and times the download from the connection, as the
+pooled connection did before; pooled HTTP connections are dropped when the
+adapter changes; a global IPv6 address is preferred to a unique-local one;
+the OpenAI session no longer picked up `HTTPS_PROXY` on the way. Tests now
+pin that the SDK dials through `DefaultDialer` (a local server, no network)
+and that the OpenAI dialer is the router's. **Test Key** goes through the
+adapter picked, like Run Test, and both say which adapter they used.
+
+**Not verified:** Windows. The binding there is built from the documented
+API and cross-compiles, and `TestTheWindowsSocketIsBoundToTheAdapter`
+reads the option back — on a Windows machine; check on the PC with two
+adapters that the log's "connected through the chosen network adapter"
+line (debug logging) shows the chosen adapter's address.
+
+## A choppy voice with a fast, continuous speaker; and a voice m could not bring back (2026-12-04)
+
+**Reported from the Windows PC (Gemini, Korean to English):** with a speaker
+who talks fast and without pauses, the translated voice breaks up. When the
+voice went altogether, pressing m twice did not bring it back; stopping and
+starting the session with 0 did.
+
+**Fast speech is not the cause, measured.** 217 s of Korean synthesized at a
+fast rate with no pause longer than 220 ms (`say -v Yuna -r 270`), 150 s of
+it through a live Gemini session (`spikes/s3_sync`): 162 s of speech back,
+in 250 ms blobs every 250 ms (gaps p99 0.33 s, max 0.38 s) — real time,
+however fast the input. Replayed at its arrival times through the player
+(`TestReplayRecordedRun`): no audio dropped, 0.01 s run dry, the queue at
+0.43 s average and 0.59 s at most. The music gate's classifier scored the
+same speech 0.00 for music throughout, so it is not cutting the input
+either.
+
+**Network pauses, simulated, do little at these sizes.** The same arrivals
+with jitter added (exponential, mean 30 ms) and stalls of 0.3–1.2 s at 1–3%
+of blobs, five seeds each: still nothing dropped; the queue rises to about
+0.8 s after the first stall and the silence trimming holds it there; it ran
+dry 2–8 times in 160 s for about 20 ms each. A bigger start-up cushion
+(400–800 ms against 200) changed none of that, so the buffering was left
+alone. What would break up the voice is a pause longer than the queue —
+over a second — or a far end that sends broken speech, and which it is can
+only be read off that PC.
+
+**So the log now says.** A running player logs a `playback` line every
+minute: played, `dry_outs`, `silence_ms`, `dropped_ms`, `trimmed_ms`, the
+queue, and `max_arrival_gap_ms` — at warning level when audio was dropped
+or the stream stopped for a second. A log from the PC with the time the
+voice broke up tells the network (long gaps) from overflow (dropped) from
+the service (neither).
+
+**The voice that m could not bring back.** With the output set to System
+default, the player opened the default device *by its ID*, and miniaudio
+does not follow a device opened that way. When Windows' default output moved
+— a headset or display connected, a remote session — LiveCap went on
+playing to the old endpoint: nothing stopped, so 1.16.2's stall and stop
+detection had nothing to see, and m only changed the gain. A restart (0)
+resolved the default afresh. Now every 2 s of a session the device the
+setting would open is compared with the one playing (a light listing, under
+1 ms here, off the UI goroutine), and the player is reopened on a change,
+with "Speaking through …" on screen; a named device that comes back after a
+fallback is returned to the same way. On this Mac the player's record of
+what it opened and the fresh listing agreed for all 4 devices that open
+(`TestAnOpenDeviceIsTheCurrentOne`), so a healthy session is never
+reopened. And muting now opens the output device afresh, while nothing can
+be heard, so m twice is a way back for a fault nothing here can detect.
+
+**With a Windows voice, the line boundaries.** Told afterwards that the PC
+is Windows (and that the music gate is off): a chosen Windows voice starts
+PowerShell for every line, and the next line was synthesized only once the
+one before had been handed to the player — 0.8 s (leadMS) before it
+finished playing. Any synthesis slower than that left a gap at every
+boundary, and a speaker who never pauses makes every sentence a boundary:
+the voice breaks up, sentence by sentence. PowerShell's start alone is
+often about a second; it has not been measured on that PC. Now the next
+line is synthesized while this one plays, one line ahead and no further, so
+the backlog rule (three lines, oldest dropped) still decides what is lost.
+With a fake synthesizer taking 1 s for lines of 1.2 s: 0 lines late, where
+the old order — re-run by putting it back — had 2 of 3 late and 0.4 s of
+silence. The log's `local voice stopped` line now carries `synth_avg_ms`,
+`synth_max_ms`, `late_lines` and `late_silence_ms`, and the first late line
+of a session is a warning with its synthesis time.
+
+**Not verified:** none of it on Windows, and the default-device change was
+driven through the code, not by plugging in a headset. Which voice that PC
+uses is not known here.
+
+**What the second red team changed (the same day).** A review of the above,
+against everything reported, found four things to fix before release:
+
+- *Following the default could itself chop the voice.* A reopen is a gap,
+  and a system whose listing and opening disagree about which device is
+  which would have reopened every 2 s for ever. Now a reopen that does not
+  land on the device listed ends the following for the session, and so does
+  a default that moves more than three times in a minute; each is logged.
+- *The log could not see the computer holding up its own sound.* The
+  `playback` line now carries `max_callback_gap_ms`, the longest wait
+  between two asks from the device (every 20 ms when healthy), and is a
+  warning when audio was dropped or that wait reached 100 ms. A pause in
+  arrival alone is no longer a warning: the service is quiet between
+  sentences as often as not.
+- *A failed device listing was silent.* It is logged once a session. The
+  listing also holds the audio backend's lock now, and never builds a
+  backend, so a check still out at quit cannot touch one being freed.
+- *"Captions but no speech" only said so.* Pressing 0 is what brought the
+  voice back in the field, so the session now reconnects by itself the
+  first time in five minutes (*The service stopped sending speech —
+  reconnecting*); only if that brings nothing is the old notice shown. The
+  docs no longer promise that m twice brings the voice back — it brings back
+  a device that went quiet, and 0 twice is the next step.
+
+Smaller: mute reopens the device after its notice, so a device that will not
+open says so last; the Preferences tests look an adapter up once per dial,
+so one that vanishes in between cannot be measured under another's name;
+the local voice's late-line count starts afresh after a clear; the docs
+note that DNS still uses the system's setting. Each new rule was checked by
+breaking it (mutation): all caught.

@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
 
+	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/captions"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 	"github.com/dennis2lee/live-translation/src_go/internal/credentials"
@@ -50,12 +51,24 @@ func newTestWindowWith(t *testing.T, change func(*config.Settings)) *Window {
 		func(string, string) error { return nil },
 	))
 
+	co := currentOutput
+	t.Cleanup(func() { currentOutput = co })
+
 	settings := config.Default()
 	settings.TranscriptDir = dir
 	if change != nil {
 		change(&settings)
 	}
 	w := NewWindow(test.NewApp(), settings)
+	w.background = func(f func()) { f() }
+	// No real device is ever compared with the fakes the tests play on: the
+	// current device is whatever is playing.
+	currentOutput = func(string) (audio.OutputDevice, error) {
+		if p := w.player.Load(); p != nil {
+			return p.Device(), nil
+		}
+		return audio.OutputDevice{}, errors.New("nothing playing")
+	}
 	t.Cleanup(w.Shutdown)
 	return w
 }

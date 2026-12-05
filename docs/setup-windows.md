@@ -254,6 +254,16 @@ OpenAI session itself every 50. Either way LiveCap prepares the new session
 in advance and switches over in a pause, so you should not notice.
 This is **Preferences → Behaviour → Warm session handover**, on by default.
 
+### More than one network connection
+
+If the computer has more than one active connection — wired and Wi‑Fi, say,
+or a second network card — choose which one carries the translation under
+**Preferences → API → Network adapter**. **System default** leaves it to
+Windows. **Run Test** measures the adapter picked, before you apply it. A
+change applies at once: a running session reconnects through the new adapter.
+Looking up the service's address still uses Windows's own DNS setting; only
+the connection itself goes through the adapter chosen.
+
 ---
 
 ## Troubleshooting
@@ -272,7 +282,10 @@ This is **Preferences → Behaviour → Warm session handover**, on by default.
 | The captions come after the voice | **Complete phrases only** is on: each caption waits for its sentence to end, so it comes about as long after the voice as the sentence is — three to four seconds for a five-second sentence. Press **9** to turn it off. The captions are then drawn word by word as the translation arrives, just ahead of the voice. |
 | A caption appears dimmed, then is redrawn when the sentence ends | **Preferences → Captions → Dim text in progress** is on. Turn it off and text in progress is drawn where it will stay, in the text colour, so nothing is redrawn. |
 | With **Complete phrases only** on, the first caption is written word by word | That is the sentence in progress, shown while the box is empty. To see each sentence only once it is finished, untick **Preferences → Behaviour → Show text in progress in an empty box**. A sentence still unfinished after 10 s is shown in progress anyway, so the box never sits blank through long speech. |
-| Captions, but no voice | The caption area says why. *Translated speech stopped … reopening*: the output device stopped (unplugged, switched, or taken by another app), and LiveCap reopens it. *Cannot speak the translation*: the device would not open; LiveCap tries again, waiting up to 30 s between tries. *The voice … is not working*: the Windows voice failed, and the model's voice is used instead. *Speech volume is at 0%*: raise **Volume**. *Captions are arriving but the service is sending no speech*: the problem is at the service; send the log. If nothing is said, click **Play Test Sound**. If you cannot hear it, check **Output device**, and that LiveCap is not muted in the Windows volume mixer. |
+| Captions, but no voice | The caption area says why. *Translated speech stopped … reopening*: the output device stopped (unplugged, switched, or taken by another app), and LiveCap reopens it. *Cannot speak the translation*: the device would not open; LiveCap tries again, waiting up to 30 s between tries. *The voice … is not working*: the Windows voice failed, and the model's voice is used instead. *Speech volume is at 0%*: raise **Volume**. *The service stopped sending speech — reconnecting*: captions kept coming with no speech for 20 s, so LiveCap reconnected to the service. *Captions are arriving but the service is sending no speech*: the same again within 5 minutes of that; the problem is at the service — send the log. *Speaking through …*: the system's output moved — a headset plugged in, a display woken — and LiveCap followed it. If nothing is said, press **m** twice: muting opens the output device afresh, which brings back a device that went quiet without saying so. If the voice is still gone, press **0** twice to start the session again. If it does not, click **Play Test Sound**. If you cannot hear it, check **Output device**, and that LiveCap is not muted in the Windows volume mixer. |
+| The voice breaks up, while the captions keep coming | Usually the network: the translated speech arrives in pieces a quarter of a second apart, and a pause in the connection is a gap in the voice. If the computer has more than one connection, click **Run Test** for each under **Preferences → API → Network adapter** and choose the steadiest. The log has a *playback* line every minute: *max_arrival_gap_ms* near or above 1000 means the connection paused; *dropped_ms* above 0 means speech was thrown away; *max_callback_gap_ms* of 100 or more means the computer held up its own sound output. With a voice chosen under **Preferences → Output → Voice**: A Windows voice starts PowerShell for every sentence; since 1.17 the next sentence is prepared while one plays, and the log's *local voice stopped* line gives *synth_avg_ms* and *late_lines* — a sentence not ready in time. Send the log with the time it happened. |
+| *… unavailable — using the system's network* | The adapter chosen under **Preferences → API → Network adapter** is unplugged or switched off. The translation goes through Windows' own route meanwhile. Reconnect it, or choose another. |
+| The session will not connect after choosing an adapter | That adapter is connected but has no internet. Choose another, or **System default**, and click **Run Test** to check. |
 | The translation is echoed and repeated | The speakers are feeding the microphone. Use headphones, or turn off **Speak the translation aloud**. |
 | Anything else | **Preferences → Behaviour** shows where the log file is (under `%APPDATA%\LiveCap`). Include it when reporting a problem. It never contains your key. |
 

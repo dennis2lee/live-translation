@@ -22,6 +22,7 @@ import (
 	"github.com/dennis2lee/live-translation/src_go/internal/credentials"
 	"github.com/dennis2lee/live-translation/src_go/internal/logging"
 	"github.com/dennis2lee/live-translation/src_go/internal/netcheck"
+	"github.com/dennis2lee/live-translation/src_go/internal/netroute"
 	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 	"github.com/dennis2lee/live-translation/src_go/internal/resample"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
@@ -54,6 +55,10 @@ func main() {
 	if path := logging.Setup(settings.DebugLogging); path != "" {
 		slog.Info("logging to file", "path", path, "debug", settings.DebugLogging)
 	}
+	// Before anything connects — the selftest included — so every connection
+	// goes out through the adapter chosen in Preferences.
+	netroute.Install()
+	netroute.Default.Use(settings.NetworkAdapter)
 
 	if *selftest {
 		os.Exit(runSelftest())
@@ -153,6 +158,14 @@ func runSelftest() int {
 		report("audio input", true, fmt.Sprintf("%d device(s): %s", len(devices), names))
 	}
 
+	if name := config.Load().NetworkAdapter; name != "" {
+		if a, found := netroute.Find(name); found {
+			report("network adapter", true, a.Name)
+		} else {
+			// Not a failure: sessions fall back to the system's route.
+			report("network adapter", true, name+" is not connected — the system's route is used")
+		}
+	}
 	latency := netcheck.MeasureLatency(netcheck.HostFor(string(provider)), netcheck.LiveAPIPort, 3, 0)
 	if latency.OK() {
 		report("live api reachable", true,

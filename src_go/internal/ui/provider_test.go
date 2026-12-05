@@ -160,9 +160,9 @@ func TestTestKeyAsksTheChosenProvider(t *testing.T) {
 	w := newTestWindow(t)
 	type call struct{ provider, key string }
 	calls := make(chan call, 1)
-	old := testKeyFor
-	testKeyFor = func(provider, key string) error { calls <- call{provider, key}; return nil }
-	t.Cleanup(func() { testKeyFor = old })
+	old := testKeyVia
+	testKeyVia = func(provider, key string, _ translator.Dial) error { calls <- call{provider, key}; return nil }
+	t.Cleanup(func() { testKeyVia = old })
 
 	p := openPrefs(t, w)
 	selectProvider(p, config.ProviderOpenAI)

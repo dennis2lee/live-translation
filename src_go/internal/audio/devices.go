@@ -15,6 +15,8 @@
 package audio
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -228,4 +230,66 @@ func ResolveDevice(name string) (InputDevice, bool) {
 // ResolveOutputDevice is the same for playback.
 func ResolveOutputDevice(name string) (OutputDevice, bool) {
 	return resolveByName(ListOutputDevices(), name, "output")
+}
+
+// CurrentOutput is the device a player asked for name would open now: the
+// named device if it is present, otherwise the system's default. Found
+// without querying formats, and without logging a missing name, so it is
+// cheap and quiet enough to ask every few seconds through a session.
+//
+// It is asked off the UI goroutine, so it holds the context's lock while it
+// lists — shutdown releasing the context mid-list would free it under the
+// call — and it never builds a context: one is open whenever a player is,
+// and after shutdown there is nothing to ask about.
+func CurrentOutput(name string) (OutputDevice, error) {
+	contextMu.Lock()
+	defer contextMu.Unlock()
+	if sharedContext == nil {
+		return OutputDevice{}, errors.New("the audio backend is not open")
+	}
+	infos, err := sharedContext.Devices(malgo.Playback)
+	if err != nil {
+		return OutputDevice{}, fmt.Errorf("could not list the output devices: %w", err)
+	}
+	devices := make([]OutputDevice, 0, len(infos))
+	for _, info := range infos {
+		devices = append(devices, OutputDevice{Name: info.Name(), IsDefault: info.IsDefault != 0, id: info.ID})
+	}
+	d, ok := currentOf(devices, name)
+	if !ok {
+		return OutputDevice{}, errors.New("there is no output device")
+	}
+	return d, nil
+}
+
+// currentOf is CurrentOutput's choice, on a list: resolveByName's rule
+// without its warning.
+func currentOf(devices []OutputDevice, name string) (OutputDevice, bool) {
+	if strings.TrimSpace(name) != "" {
+		for _, d := range devices {
+			if d.Name == name {
+				return d, true
+			}
+		}
+	}
+	for _, d := range devices {
+		if d.IsDefault {
+			return d, true
+		}
+	}
+	if len(devices) > 0 {
+		return devices[0], true
+	}
+	return OutputDevice{}, false
+}
+
+// Same reports whether d and o are the same endpoint.
+func (d OutputDevice) Same(o OutputDevice) bool { return d.id == o.id && d.Name == o.Name }
+
+// FakeOutputForTests is an OutputDevice another package's test can build and
+// tell apart by id.
+func FakeOutputForTests(name string, id byte) OutputDevice {
+	d := OutputDevice{Name: name}
+	d.id[0] = id
+	return d
 }

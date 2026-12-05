@@ -18,6 +18,7 @@ import (
 	"github.com/dennis2lee/live-translation/src_go/internal/classify"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 	"github.com/dennis2lee/live-translation/src_go/internal/logging"
+	"github.com/dennis2lee/live-translation/src_go/internal/netroute"
 	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 	"github.com/dennis2lee/live-translation/src_go/internal/transcript"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
@@ -164,6 +165,9 @@ type Window struct {
 	// shuttingDown turns onTick into a no-op. Shutdown signals the tick and
 	// never waits for it — see Shutdown for why waiting deadlocks.
 	shuttingDown atomic.Bool
+	// background runs f off the UI goroutine: go f(), and f() in the tests,
+	// which then see its result at once. See checkOutputDevice.
+	background func(f func())
 }
 
 // NewWindow builds the caption window.
@@ -177,9 +181,14 @@ func NewWindow(app fyne.App, settings config.Settings) *Window {
 		newSpeaker: func(deviceName string, sourceRate int) speaker {
 			return audio.NewPlayer(deviceName, sourceRate)
 		},
+		background: func(f func()) { go f() },
 	}
 	w.buffer = newBuffer(settings)
 	w.view = NewCaptionView(settings)
+	// main chose the adapter already, for the selftest; from here the window
+	// owns the setting, and applySettings changes it.
+	netroute.Default.Use(settings.NetworkAdapter)
+	netroute.Default.OnMissing(w.adapterLost)
 
 	// The version is in the title because a screenshot of a bug report is
 	// often all there is to say which build produced it, and the About box is
@@ -403,6 +412,16 @@ func (w *Window) applySettings(next config.Settings) {
 		logging.SetDebug(next.DebugLogging)
 		slog.Info("debug logging changed", "on", next.DebugLogging, "log", logging.Path())
 	}
+	if next.NetworkAdapter != old.NetworkAdapter {
+		// For every connection from here on; the session's is reopened
+		// below, so the change is not left waiting for the next handover.
+		slog.Info("network adapter changed", "from", orSystemRoute(old.NetworkAdapter),
+			"to", orSystemRoute(next.NetworkAdapter))
+		netroute.Default.Use(next.NetworkAdapter)
+		// A key test or a model download must not reuse a connection kept
+		// open on the old adapter.
+		netroute.CloseIdleConnections()
+	}
 	w.applyBufferSettings()
 	w.view.ApplySettings(next)
 	w.pushLines()
@@ -540,8 +559,53 @@ func sessionNeedsRestart(old, next config.Settings) bool {
 		old.AdaptiveSessionPrep != next.AdaptiveSessionPrep ||
 		old.WarmHandover != next.WarmHandover ||
 		old.EchoTargetLanguage != next.EchoTargetLanguage ||
+		old.NetworkAdapter != next.NetworkAdapter ||
 		vocabularyChanged(old, next)
 }
+
+func orSystemRoute(adapter string) string {
+	if adapter == netroute.SystemDefault {
+		return "system route"
+	}
+	return adapter
+}
+
+// noteNetworkAdapter says so on screen when the chosen adapter is not there
+// as a session starts. The session goes ahead on the system's route — the
+// log already says that — but someone who chose an adapter for a reason
+// should not find out from the bill or the lag.
+func (w *Window) noteNetworkAdapter() {
+	name := w.settings.NetworkAdapter
+	if name == netroute.SystemDefault {
+		return
+	}
+	if _, ok := findAdapter(name); !ok {
+		// The log line is netroute's, when the session's dial falls back.
+		w.showNotice(adapterMissingNotice(name))
+		return
+	}
+	slog.Info("connecting through the chosen network adapter", "adapter", name)
+}
+
+func adapterMissingNotice(name string) string {
+	return name + " unavailable — using the system's network"
+}
+
+// adapterLost is netroute's report that a connection fell back to the
+// system's route because the chosen adapter has gone — a reconnect or a
+// handover mid-session, which noteNetworkAdapter at the start cannot see.
+// Called on the dialling goroutine.
+func (w *Window) adapterLost(name string) {
+	fyne.Do(func() {
+		if w.shuttingDown.Load() {
+			return
+		}
+		w.showNotice(adapterMissingNotice(name))
+	})
+}
+
+// findAdapter is netroute.Find, indirected for the tests.
+var findAdapter = netroute.Find
 
 // vocabularyChanged reports a change to the word lists that a session would
 // actually use. OpenAI takes no vocabulary, so changing the lists there —
@@ -859,8 +923,15 @@ func (w *Window) stopVoice() {
 	w.voiceActive.Store(false)
 	if stats, ok := w.voice.(interface{ Stats() (int64, int64, int64) }); ok {
 		spoken, dropped, failed := stats.Stats()
-		slog.Info("local voice stopped", "voice", w.voice.Voice(),
-			"spoken", spoken, "dropped", dropped, "failed", failed)
+		attrs := []any{"voice", w.voice.Voice(), "spoken", spoken, "dropped", dropped, "failed", failed}
+		if timing, ok := w.voice.(interface {
+			Timing() (time.Duration, time.Duration, int64, time.Duration)
+		}); ok {
+			avg, worst, late, gap := timing.Timing()
+			attrs = append(attrs, "synth_avg_ms", avg.Milliseconds(), "synth_max_ms", worst.Milliseconds(),
+				"late_lines", late, "late_silence_ms", gap.Milliseconds())
+		}
+		slog.Info("local voice stopped", attrs...)
 	}
 	if w.voice != nil {
 		guard("stopping local speech", w.voice.Stop)
@@ -911,6 +982,8 @@ type speaker interface {
 	SetVolume(v float64)
 	// Fault says why the open device has stopped playing, or "".
 	Fault(now time.Time) string
+	// Device is the device it opened.
+	Device() audio.OutputDevice
 }
 
 // playerRef boxes the interface so it can live in an atomic.Pointer.
@@ -979,9 +1052,10 @@ func (w *Window) speechGain() float64 {
 // going in, so nothing lingers; coming out, so what was said while muted does
 // not arrive all at once and stale.
 //
-// Speech is silenced by gain rather than by stopping the device: reopening
-// one takes long enough to clip the first word, and mute is pressed when
-// someone walks in — it has to be instant in both directions.
+// Speech is silenced by gain, at once: mute is pressed when someone walks in.
+// Only then, with nothing to be heard, is the output device opened afresh —
+// a device gone quiet in a way nothing here can see is back by the unmute.
+// Unmuting never reopens: that takes long enough to clip the first word.
 func (w *Window) ToggleMute() {
 	next := !w.muted
 	// Cleared while muted, in both directions: clearing settles a
@@ -1017,9 +1091,25 @@ func (w *Window) ToggleMute() {
 	slog.Info("translation mute toggled", "muted", w.muted)
 	if w.muted {
 		w.showNotice("Translation muted — press m to unmute")
+		// Last, so a device that will not open says so over the notice
+		// above. Pressing m twice was what people tried when the voice went,
+		// and before 1.17 it changed nothing.
+		w.reopenOutput("muted")
 	} else {
 		w.showNotice("Translation unmuted")
 	}
+}
+
+// reopenOutput closes the output device and opens the one the setting
+// names now — the system's current default, or the chosen device back
+// after a fallback.
+func (w *Window) reopenOutput(why string) {
+	if w.player.Load() == nil {
+		return
+	}
+	slog.Info("reopening the output device", "why", why)
+	w.stopPlayer()
+	w.startPlayer()
 }
 
 // stopPlayer releases the output device. Safe when nothing is playing.
@@ -1089,6 +1179,7 @@ func (w *Window) StartTranslation() {
 	// from the shortest wait.
 	w.speech = speechWatch{since: time.Now()}
 	w.startPlayer()
+	w.noteNetworkAdapter()
 
 	if err := tr.Start(); err != nil {
 		w.stopMusicGate()
@@ -1455,6 +1546,7 @@ func (w *Window) OpenTranscriptDir() {
 // calls StopTranslation directly.
 func (w *Window) Shutdown() {
 	w.shutdownOnce.Do(func() {
+		netroute.Default.OnMissing(nil)
 		// The tick is signalled and never waited for. It may be parked inside
 		// fyne.Do, which needs the UI goroutine — and Shutdown itself runs
 		// *on* the UI goroutine, because that is the only thread AppKit lets

@@ -280,6 +280,13 @@ type Settings struct {
 	// reason to restart a session.
 	WordPreset string `json:"word_preset"`
 
+	// NetworkAdapter is the adapter every connection goes out through, by the
+	// system's name for it ("Ethernet", "Wi-Fi"; en0 on macOS). "" is the
+	// system's own route, which is what a PC with one adapter wants. One that
+	// is not there when a connection is made is passed over for the system's
+	// route — see internal/netroute.
+	NetworkAdapter string `json:"network_adapter"`
+
 	// API
 	//
 	// Provider is the translation service. Absent from settings files written

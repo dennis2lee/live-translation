@@ -22,15 +22,19 @@ package netcheck
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/dennis2lee/live-translation/src_go/internal/netroute"
 )
 
 const (
@@ -238,6 +242,23 @@ func (r Report) SummaryLines() []string {
 // ICMP ping is not usable here — it needs a raw socket, and Google's front end
 // does not answer it consistently anyway.
 func MeasureLatency(host string, port, samples int, timeout time.Duration) Latency {
+	return MeasureLatencyVia(nil, host, port, samples, timeout)
+}
+
+// DialFunc opens a connection. nil means netroute.Default: the adapter chosen
+// in Preferences, or the system's route.
+type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+func orRouted(dial DialFunc) DialFunc {
+	if dial == nil {
+		return netroute.Default.DialContext
+	}
+	return dial
+}
+
+// MeasureLatencyVia is MeasureLatency through dial.
+func MeasureLatencyVia(dial DialFunc, host string, port, samples int, timeout time.Duration) Latency {
+	dial = orRouted(dial)
 	if host == "" {
 		host = LiveAPIHost
 	}
@@ -254,7 +275,9 @@ func MeasureLatency(host string, port, samples int, timeout time.Duration) Laten
 	address := net.JoinHostPort(host, fmt.Sprint(port))
 	for i := 0; i < samples; i++ {
 		started := time.Now()
-		conn, err := net.DialTimeout("tcp", address, timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		conn, err := dial(ctx, "tcp", address)
+		cancel()
 		if err != nil {
 			result.Failures++
 			result.Err = truncate(err.Error(), 120)
@@ -269,6 +292,11 @@ func MeasureLatency(host string, port, samples int, timeout time.Duration) Laten
 
 // MeasureDownload fetches nbytes of zeros and times it.
 func MeasureDownload(baseURL string, nbytes int, timeout time.Duration) Throughput {
+	return MeasureDownloadVia(nil, baseURL, nbytes, timeout)
+}
+
+// MeasureDownloadVia is MeasureDownload through dial.
+func MeasureDownloadVia(dial DialFunc, baseURL string, nbytes int, timeout time.Duration) Throughput {
 	flow := Throughput{Direction: "download"}
 	if nbytes <= 0 {
 		nbytes = DownloadBytes
@@ -285,8 +313,17 @@ func MeasureDownload(baseURL string, nbytes int, timeout time.Duration) Throughp
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
+	// Timed from the moment there is a connection. Before 1.17 the download
+	// rode the upload's pooled connection, so its figure never included a
+	// handshake; each measurement now has a client of its own — through the
+	// adapter under test — and this keeps the figure comparable.
 	started := time.Now()
-	resp, err := client(timeout).Do(req)
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { started = time.Now() },
+	}))
+	c := client(timeout, dial)
+	defer c.CloseIdleConnections()
+	resp, err := c.Do(req)
 	if err != nil {
 		flow.Err = truncate(err.Error(), 120)
 		return flow
@@ -309,6 +346,11 @@ func MeasureDownload(baseURL string, nbytes int, timeout time.Duration) Throughp
 // MeasureUpload posts nbytes of zeros and times it. This is the direction the
 // audio travels, and the only one that decides whether a session works.
 func MeasureUpload(url string, nbytes int, timeout time.Duration) Throughput {
+	return MeasureUploadVia(nil, url, nbytes, timeout)
+}
+
+// MeasureUploadVia is MeasureUpload through dial.
+func MeasureUploadVia(dial DialFunc, url string, nbytes int, timeout time.Duration) Throughput {
 	flow := Throughput{Direction: "upload"}
 	if nbytes <= 0 {
 		nbytes = UploadBytes
@@ -331,7 +373,9 @@ func MeasureUpload(url string, nbytes int, timeout time.Duration) Throughput {
 	req.ContentLength = int64(nbytes)
 
 	started := time.Now()
-	resp, err := client(timeout).Do(req)
+	c := client(timeout, dial)
+	defer c.CloseIdleConnections()
+	resp, err := c.Do(req)
 	if err != nil {
 		flow.Err = truncate(err.Error(), 120)
 		return flow
@@ -368,9 +412,9 @@ func HostFor(provider string) string {
 // The measurements RunFor makes, indirected so a test can check what it
 // asks for and what it judges against without the network.
 var (
-	measureLatency  = MeasureLatency
-	measureUpload   = MeasureUpload
-	measureDownload = MeasureDownload
+	measureLatency  = MeasureLatencyVia
+	measureUpload   = MeasureUploadVia
+	measureDownload = MeasureDownloadVia
 )
 
 // Run runs the whole check for Gemini. Blocking — call it off the UI
@@ -380,25 +424,37 @@ func Run() Report { return RunFor("gemini") }
 // RunFor runs the whole check for a provider: the round trip to the server
 // its sessions connect to, and the upload judged against what its audio
 // takes.
-func RunFor(provider string) Report {
+func RunFor(provider string) Report { return RunVia(provider, nil, "") }
+
+// RunVia is RunFor through dial — the adapter picked in Preferences, which
+// may not be applied yet. adapter is its name, for the log.
+func RunVia(provider string, dial DialFunc, adapter string) Report {
 	report := Report{
-		Latency:  measureLatency(HostFor(provider), LiveAPIPort, LatencySamples, LatencyTimeout),
+		Latency:  measureLatency(dial, HostFor(provider), LiveAPIPort, LatencySamples, LatencyTimeout),
 		NeedKbps: KbpsFor(provider),
 	}
-	report.Upload = measureUpload("", UploadBytes, Timeout)
-	report.Download = measureDownload("", DownloadBytes, Timeout)
-	slog.Info("network check", "verdict", report.Verdict())
+	report.Upload = measureUpload(dial, "", UploadBytes, Timeout)
+	report.Download = measureDownload(dial, "", DownloadBytes, Timeout)
+	slog.Info("network check", "verdict", report.Verdict(), "adapter", orDefault(adapter, "system route"))
 	for _, line := range report.SummaryLines() {
 		slog.Info("  " + line)
 	}
 	return report
 }
 
-func client(timeout time.Duration) *http.Client {
+// client is an HTTP client whose connections go through dial: a transport of
+// its own rather than http.DefaultTransport, so the test measures the
+// adapter it was asked about.
+func client(timeout time.Duration, dial DialFunc) *http.Client {
 	if timeout == 0 {
 		timeout = Timeout
 	}
-	return &http.Client{Timeout: timeout}
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         orRouted(dial),
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}}
 }
 
 func orDefault(s, fallback string) string {

@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -88,6 +89,18 @@ const (
 	// device that has gone: unplugged, switched off, taken by another
 	// application, or lost by the system's audio service.
 	PlayStallSeconds = 3
+
+	// PlayReportEvery is how often a running player logs how the last stretch
+	// went. Choppy speech reported from a PC nobody here can see has three
+	// causes that sound alike — the network pausing (long gaps between
+	// arrivals, the queue running dry), the queue overflowing (audio
+	// dropped), and the far end itself — and a line a minute tells them apart
+	// against the time someone noticed.
+	PlayReportEvery = time.Minute
+	// PlayCallbackGapWarn is a wait between two asks from the device that
+	// makes the minute's report a warning: five periods, a break anyone
+	// listening hears.
+	PlayCallbackGapWarn = 5 * PlayCallbackMS * time.Millisecond
 )
 
 // Player speaks the translated audio the model sends back.
@@ -166,9 +179,71 @@ type Player struct {
 	// bytes at the device format, across writes. See shedArrivingSilence.
 	arrivalSilence int
 
+	// dryOuts counts the queue running dry while playing — a gap heard in
+	// the middle of speech when the stream is continuous. Device callback.
+	dryOuts atomic.Int64
+	// callbackGap is the longest wait between two asks from the device since
+	// the last report, in nanoseconds; callbackSeen is set by the first ask
+	// after Start. A device asks every PlayCallbackMS; a wait many times that
+	// is the system's audio thread held up, heard as a break in the voice
+	// whatever the queue holds.
+	callbackGap  atomic.Int64
+	callbackSeen atomic.Bool
+	// report is the stretch PlayReportEvery logs, under mu.
+	report playReport
+
 	// Scratch, owned by Write once running.
 	mono        []float32
 	interleaved []byte
+}
+
+// playReport is one stretch's worth of what noteArrival logs.
+type playReport struct {
+	since, lastArrival time.Time
+	maxGap             time.Duration
+	// The totals at the start of the stretch.
+	played, starved, dropped, trimmed, dryOuts int64
+}
+
+// noteArrival records audio arriving at now, and logs the stretch once it
+// has run PlayReportEvery. Called under mu, from write.
+func (p *Player) noteArrival(now time.Time, state *playState) {
+	r := &p.report
+	if !r.lastArrival.IsZero() {
+		r.maxGap = max(r.maxGap, now.Sub(r.lastArrival))
+	}
+	r.lastArrival = now
+	if r.since.IsZero() {
+		r.since = now
+		return
+	}
+	if now.Sub(r.since) < PlayReportEvery {
+		return
+	}
+	_, starved, dropped := state.ring.Stats()
+	played, trimmed, dry := state.ring.Played(), state.ring.Trimmed(), p.dryOuts.Load()
+	callbackGap := time.Duration(p.callbackGap.Swap(0))
+	// A warning only for what is certainly heard as a break: audio thrown
+	// away, or the device itself held up. A pause in arrival is not one —
+	// the service is quiet between sentences, and OpenAI's stream runs dry
+	// between utterances as a matter of course — so that is reported, not
+	// flagged.
+	level := slog.LevelInfo
+	if dropped > r.dropped || callbackGap >= PlayCallbackGapWarn {
+		level = slog.LevelWarn
+	}
+	slog.Log(context.Background(), level, "playback",
+		"seconds", int(now.Sub(r.since).Seconds()),
+		"played_ms", p.msOf(played-r.played),
+		"dry_outs", dry-r.dryOuts,
+		"silence_ms", p.msOf(starved-r.starved),
+		"dropped_ms", p.msOf(dropped-r.dropped),
+		"trimmed_ms", p.msOf(trimmed-r.trimmed),
+		"queued_ms", p.msOf(int64(state.ring.Available())),
+		"max_arrival_gap_ms", r.maxGap.Milliseconds(),
+		"max_callback_gap_ms", callbackGap.Milliseconds())
+	*r = playReport{since: now, lastArrival: now,
+		played: played, starved: starved, dropped: dropped, trimmed: trimmed, dryOuts: dry}
 }
 
 // NewPlayer builds a player for the named device. An empty name means the
@@ -244,6 +319,10 @@ func (p *Player) Start() (OutputDevice, error) {
 		pauseKeep:   p.devRate * frameBytes * PlayPauseKeepMS / 1000,
 	}
 	p.primed.Store(false)
+	p.report = playReport{}
+	p.dryOuts.Store(0)
+	p.callbackGap.Store(0)
+	p.callbackSeen.Store(false)
 
 	// The device is opened at its own rate and the audio is converted to meet
 	// it. Never the other way round — the capture rule, read backwards.
@@ -334,6 +413,7 @@ func (p *Player) Stop() {
 		slog.Info("audio playback stopped",
 			"played_ms", p.msOf(state.ring.Played()),
 			"starved_callbacks", starved, "silence_ms", p.msOf(starvedBytes),
+			"dry_outs", p.dryOuts.Load(),
 			"dropped_ms", p.msOf(dropped), "trimmed_ms", p.msOf(state.ring.Trimmed()),
 			"device_stopped", p.deviceStopped.Load(),
 			"freezes_removed", len(p.freeze.runStarts),
@@ -441,6 +521,7 @@ func (p *Player) write(pcm []byte, gated bool) {
 	if !p.running || p.resampler == nil || state == nil {
 		return
 	}
+	p.noteArrival(time.Now(), state)
 
 	gain := float32(math.Float64frombits(p.gain.Load()))
 
@@ -555,7 +636,7 @@ func (p *Player) Buffered() int {
 // No UI, no allocation, no lock but the ring's own.
 
 func (p *Player) onPlayback(out, _ []byte, frames uint32) {
-	p.lastCallback.Store(time.Now().UnixNano())
+	p.noteCallback(time.Now().UnixNano())
 	if len(out) == 0 {
 		return
 	}
@@ -595,9 +676,28 @@ func (p *Player) onPlayback(out, _ []byte, frames uint32) {
 	if n := state.ring.Read(block); n < len(block) {
 		// Ran dry. Re-arm the cushion so the next utterance starts with one.
 		p.primed.Store(false)
+		p.dryOuts.Add(1)
 	}
 	if want < len(out) {
 		clear(out[want:])
+	}
+}
+
+// noteCallback records the device asking for audio at now, in UnixNano, and
+// keeps the longest wait between two asks. The first ask after Start is not
+// counted: the wait before it is the device starting up.
+func (p *Player) noteCallback(now int64) {
+	prev := p.lastCallback.Swap(now)
+	if !p.callbackSeen.Load() {
+		p.callbackSeen.Store(true)
+		return
+	}
+	gap := now - prev
+	for {
+		worst := p.callbackGap.Load()
+		if gap <= worst || p.callbackGap.CompareAndSwap(worst, gap) {
+			return
+		}
 	}
 }
 

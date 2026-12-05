@@ -527,3 +527,110 @@ func TestAHungSynthesizerIsGivenUpOn(t *testing.T) {
 		t.Errorf("synthesizer called %d times, want 2", calls)
 	}
 }
+
+// A synthesizer slower than the player's lead — PowerShell starting for every
+// line on Windows — used to leave a gap at every line boundary, because the
+// next line was only synthesized once this one had been handed over. Now it
+// is synthesized while this one plays: a second to synthesize lines of 1.2 s
+// leaves no gap. Before 1.17 this measured two late lines out of three.
+func TestTheNextLineIsReadyBeforeThisOneEnds(t *testing.T) {
+	var mu sync.Mutex
+	var said []string
+	slow := fakeSynth(1200, &said, &mu, nil)
+	s := newSpeakerWith("V", func([]byte) {}, func(ctx context.Context, voice, text string) ([]byte, error) {
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return slow(ctx, voice, text)
+	})
+	defer s.Stop()
+
+	for _, line := range []string{"one", "two", "three"} {
+		s.Say(line)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if spoken, _, _ := s.Stats(); spoken == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("three lines were not spoken")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	avg, worst, late, gap := s.Timing()
+	t.Logf("synthesis avg %v max %v; late %d (%v)", avg.Round(time.Millisecond), worst.Round(time.Millisecond), late, gap)
+	if late != 0 {
+		t.Errorf("%d lines were not ready when the one before ended (%v of silence)", late, gap)
+	}
+	if avg < 900*time.Millisecond || worst < avg {
+		t.Errorf("synthesis timed at avg %v max %v, want about a second", avg, worst)
+	}
+}
+
+// A synthesizer slower than the lines themselves cannot be hidden, and the
+// silence it leaves is counted — it is what the log needs to tell a slow
+// voice from a slow network.
+func TestALateLineIsCounted(t *testing.T) {
+	var mu sync.Mutex
+	var said []string
+	short := fakeSynth(300, &said, &mu, nil)
+	s := newSpeakerWith("V", func([]byte) {}, func(ctx context.Context, voice, text string) ([]byte, error) {
+		time.Sleep(time.Second)
+		return short(ctx, voice, text)
+	})
+	defer s.Stop()
+	s.Say("one")
+	s.Say("two")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if spoken, _, _ := s.Stats(); spoken == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("two lines were not spoken")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, _, late, gap := s.Timing()
+	if late != 1 || gap < 500*time.Millisecond || gap > 900*time.Millisecond {
+		t.Errorf("late %d with %v of silence, want 1 and about 0.7 s", late, gap)
+	}
+}
+
+// A Clear flushes what was sent, so the first line after one follows nothing
+// and is never late — however long it takes, and whatever the cleared line
+// would still have been playing.
+func TestALineAfterAClearIsNotLate(t *testing.T) {
+	var mu sync.Mutex
+	var said []string
+	short := fakeSynth(300, &said, &mu, nil)
+	s := newSpeakerWith("V", func([]byte) {}, func(ctx context.Context, voice, text string) ([]byte, error) {
+		time.Sleep(time.Second)
+		return short(ctx, voice, text)
+	})
+	defer s.Stop()
+	s.Say("one")
+	waitSpoken := func(n int64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if spoken, _, _ := s.Stats(); spoken == n {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d lines were not spoken", n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitSpoken(1)
+	s.Clear()
+	s.Say("two")
+	waitSpoken(2)
+	if _, _, late, gap := s.Timing(); late != 0 {
+		t.Errorf("the first line after a Clear counted late, with %v of silence", gap)
+	}
+}

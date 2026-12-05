@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
+	"github.com/dennis2lee/live-translation/src_go/internal/netroute"
 	"github.com/dennis2lee/live-translation/src_go/internal/resample"
 )
 
@@ -114,7 +115,9 @@ func openOpenAI(ctx context.Context, apiKey string, cfg SessionConfig) (*openAIS
 	// The key goes in a header, never the URL — the same rule as TestAPIKey,
 	// for the same reason: a URL ends up in error text.
 	hdr.Set("Authorization", "Bearer "+apiKey)
-	dialer := websocket.Dialer{HandshakeTimeout: OpenTimeout}
+	// Through the adapter chosen in Preferences, like the Gemini session —
+	// which gets it from websocket.DefaultDialer, see netroute.Install.
+	dialer := openAIDialer()
 	conn, resp, err := dialer.DialContext(ctx, OpenAIEndpoint, hdr)
 	if err != nil {
 		return nil, handshakeError(err, resp)
@@ -356,4 +359,10 @@ func parseOpenAIEvent(data []byte) (msg Message, ok bool, err error) {
 		return Message{}, false, errors.New("openai: session closed by the server")
 	}
 	return Message{}, false, nil
+}
+
+// openAIDialer is the OpenAI session's dialer: through the network adapter
+// chosen in Preferences, and — as before 1.17 — not through a proxy.
+func openAIDialer() *websocket.Dialer {
+	return &websocket.Dialer{HandshakeTimeout: OpenTimeout, NetDialContext: netroute.Default.DialContext}
 }

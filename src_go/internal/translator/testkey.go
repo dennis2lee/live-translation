@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// Dial opens a connection, the way net.Dialer.DialContext does.
+type Dial func(ctx context.Context, network, address string) (net.Conn, error)
 
 // KeyTestEndpoint is the cheapest authenticated call the API offers: listing
 // models is free and needs no Live session.
@@ -23,15 +27,23 @@ var KeyTestEndpoint = "https://generativelanguage.googleapis.com/v1beta/models?p
 // session can, and that is billed.
 var OpenAIKeyTestEndpoint = "https://api.openai.com/v1/models/" + OpenAIModel
 
-// TestKeyFor tests a key against the provider it is for.
-func TestKeyFor(provider, key string) error {
+// TestKeyFor tests a key against the provider it is for, by the route a
+// session would take.
+func TestKeyFor(provider, key string) error { return TestKeyVia(provider, key, nil) }
+
+// TestKeyVia is TestKeyFor through dial — the network adapter picked in
+// Preferences, which may not be applied yet. nil is the route a session
+// would take.
+func TestKeyVia(provider, key string, dial Dial) error {
 	if provider == ProviderOpenAI {
-		return testKey(OpenAIKeyTestEndpoint, key, func(r *http.Request, k string) {
+		return testKey(OpenAIKeyTestEndpoint, key, dial, func(r *http.Request, k string) {
 			r.Header.Set("Authorization", "Bearer "+k)
 		})
 	}
-	return TestAPIKey(key)
+	return testKey(KeyTestEndpoint, key, dial, geminiKeyHeader)
 }
+
+func geminiKeyHeader(r *http.Request, k string) { r.Header.Set("x-goog-api-key", k) }
 
 // TestAPIKey does one cheap authenticated call, so Preferences can say whether
 // a key works before a session is opened.
@@ -51,13 +63,11 @@ func TestKeyFor(provider, key string) error {
 // identically — a bad key answers API_KEY_INVALID either way — so nothing is
 // given up by moving it. The key is never logged.
 func TestAPIKey(key string) error {
-	return testKey(KeyTestEndpoint, key, func(r *http.Request, k string) {
-		r.Header.Set("x-goog-api-key", k)
-	})
+	return testKey(KeyTestEndpoint, key, nil, geminiKeyHeader)
 }
 
 // testKey makes one GET with the key in whatever header the provider reads.
-func testKey(endpoint, key string, authorise func(*http.Request, string)) error {
+func testKey(endpoint, key string, dial Dial, authorise func(*http.Request, string)) error {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return errors.New("no key")
@@ -70,7 +80,20 @@ func testKey(endpoint, key string, authorise func(*http.Request, string)) error 
 		return err
 	}
 	authorise(req, key)
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if dial != nil {
+		// A transport of its own, so the test goes out through the adapter
+		// it was asked about and leaves nothing pooled on it afterwards.
+		t := &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         dial,
+			TLSHandshakeTimeout: 10 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+		defer t.CloseIdleConnections()
+		client = &http.Client{Transport: t}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
