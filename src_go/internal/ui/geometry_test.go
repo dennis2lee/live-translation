@@ -3,6 +3,8 @@ package ui
 import (
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"fyne.io/fyne/v2/test"
 
@@ -171,6 +173,56 @@ func TestParseHex(t *testing.T) {
 	for _, bad := range []string{"", "1B4965", "#12345", "#GGGGGG", "#1B49655"} {
 		if got := parseHex(bad, fallback); got != fallback {
 			t.Errorf("parseHex(%q) = %v, want the fallback", bad, got)
+		}
+	}
+}
+
+// A Gujarati word too long for a line is broken between clusters: a vowel
+// sign stays with its consonant and a conjunct is not split after its virama.
+// A break inside one draws the sign on a dotted circle, or shows the virama.
+func TestWrapNeverSplitsAGujaratiCluster(t *testing.T) {
+	// One "word" of conjuncts and vowel signs, repeated past any line.
+	word := strings.Repeat("સ્ત્રીઓનું", 12)
+	for _, width := range []float32{90, 140, 230} {
+		got := Wrap(word, 44, width)
+		if len(got) < 2 {
+			t.Fatalf("width %v: %d line(s), want several", width, len(got))
+		}
+		if strings.Join(got, "") != word {
+			t.Fatalf("width %v: the text changed", width)
+		}
+		for i, line := range got {
+			first, _ := utf8.DecodeRuneInString(line)
+			if unicode.IsMark(first) {
+				t.Errorf("width %v: line %d starts with a mark: %q", width, i, line)
+			}
+			if i+1 < len(got) && strings.HasSuffix(line, "્") {
+				t.Errorf("width %v: line %d ends on a virama: %q", width, i, line)
+			}
+			if measure(line, 44) > width && len(clusters(line)) > 1 {
+				t.Errorf("width %v: line %q is wider than the box", width, line)
+			}
+		}
+	}
+}
+
+func TestClusters(t *testing.T) {
+	cases := []struct {
+		word string
+		want []string
+	}{
+		{"છે", []string{"છે"}},             // consonant + vowel sign
+		{"સ્ત્રી", []string{"સ્ત્રી"}},     // two viramas join three consonants
+		{"વધ્યું", []string{"વ", "ધ્યું"}}, // anusvara and u-sign follow
+		{"más", []string{"m", "á", "s"}},   // composed: one rune each
+		{"más", []string{"m", "á", "s"}}, // decomposed: the accent stays
+		{"계획", []string{"계", "획"}},         // Hangul unchanged
+		{"abc", []string{"a", "b", "c"}},
+	}
+	for _, c := range cases {
+		got := clusters(c.word)
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("clusters(%q) = %q, want %q", c.word, got, c.want)
 		}
 	}
 }

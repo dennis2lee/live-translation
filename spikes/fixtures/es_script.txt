@@ -1,0 +1,14 @@
+# Spanish script for the language-pair measurements (spikes/l2_languages).
+# A translation of the opening of ko_script.txt. One sentence per line; lines
+# starting with '#' are ignored. Regenerate the audio with:
+#   python3 spikes/make_tts_fixture.py --script spikes/fixtures/es_script.txt \
+#       --voice Mónica --out spikes/fixtures/es_fixture.wav
+
+Hola a todos.
+Hoy comenzamos la reunión de resultados trimestrales.
+Primero, las ventas del tercer trimestre.
+Las ventas totales aumentaron un catorce por ciento frente al mismo periodo del año pasado.
+Sin embargo, en el mercado nacional el crecimiento se ha desacelerado un poco.
+Por primera vez, la proporción de ventas en el extranjero superó el cincuenta por ciento.
+El margen operativo fue del ocho coma tres por ciento, un poco más alto de lo esperado.
+En el próximo trimestre esperamos lanzar dos productos nuevos.

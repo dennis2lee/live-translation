@@ -260,6 +260,12 @@ func TestTheSettingsThatMustNotRestartTheSession(t *testing.T) {
 			s.ClearAfterSeconds = 9
 			return s
 		},
+		// The key pair alone reaches no session: only the target does, and
+		// collect moves it when it has to (LANGUAGE_PAIR_PLAN.md).
+		"key pair": func(s config.Settings) config.Settings {
+			s.KeyFrom, s.KeyTo = "en", "es"
+			return s
+		},
 	} {
 		if sessionNeedsRestart(base, change(base)) {
 			t.Errorf("%s asked for a fresh session — every Apply would cut the audio", name)

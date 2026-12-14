@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Warm handover: the replacement is opened the moment the warning arrives and
@@ -443,7 +445,7 @@ func isTerminator(r rune) bool {
 }
 
 // similarity is the Dice coefficient of two strings' character bigrams,
-// letters and digits only, case folded. Language-agnostic: it works on
+// letters, digits and marks only, case folded. Language-agnostic: it works on
 // Korean syllables as it does on English letters, and it forgives the
 // different wording two sessions give the same sentence.
 func similarity(a, b string) float64 {
@@ -465,10 +467,16 @@ func similarity(a, b string) float64 {
 	return 2 * float64(shared) / float64(total)
 }
 
+// bigrams counts the character pairs of s: letters, digits and combining
+// marks, case-folded and NFC-composed. Marks count because a Gujarati vowel
+// sign is one (Mn/Mc), and dropping it threw away the part of each syllable
+// that tells two sentences apart. NFC because one session may send "más"
+// composed and another decomposed. Korean and English carry no marks once
+// composed, so neither changes.
 func bigrams(s string) map[[2]rune]int {
 	var rs []rune
-	for _, r := range strings.ToLower(s) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+	for _, r := range strings.ToLower(norm.NFC.String(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) {
 			rs = append(rs, r)
 		}
 	}

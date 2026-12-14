@@ -2207,3 +2207,90 @@ so one that vanishes in between cannot be measured under another's name;
 the local voice's late-line count starts afresh after a clear; the docs
 note that DNS still uses the system's setting. Each new rule was checked by
 breaking it (mutation): all caught.
+
+## Spanish and Gujarati, and a language pair on the number keys (2026-12-13)
+
+`spikes/l2_languages` streams a fixture through the real translator, on either
+provider, and prints what was heard and what came back; `-fragments` adds the
+arrival of each caption fragment. Fixtures: the Korean fixture, a Spanish one
+synthesized from `spikes/fixtures/es_script.txt` (macOS voice Mónica), and a
+Gujarati one that is **Gemini's own Gujarati output** re-recorded at 16 kHz
+(`gu_script.txt` says how). Audio is never committed; the scripts are.
+
+**Nobody who reads Gujarati has checked any of this.** "Gujarati script, figures
+right" below is what a non-reader can verify.
+
+### Does each provider handle the language
+
+| Direction | Gemini | OpenAI |
+|---|---|---|
+| ko → es | correct | correct |
+| ko → gu | Gujarati script, figures right | Gujarati script, misspellings (`ધીમળી`) |
+| es → ko | correct | correct |
+| gu → ko / es | heard as Marathi in Devanagari; ko mostly right, es often wrong | heard in Gujarati script; mistranslations ("આજે" read as a name) |
+
+Gemini's documentation lists both as bare codes. OpenAI lists 13 output
+languages with Spanish and without Gujarati, which it accepts as input only —
+yet it translated into Gujarati when asked. The Translation tab says so and
+does not refuse the choice. The Gujarati-source row is confounded by the
+fixture being synthetic speech from one of the two models under test.
+
+### How fragments arrive (`-fragments`, 40 s of the Korean fixture)
+
+| Target | Fragments | Median length | Median gap | Leading space | Starting on a mark |
+|---|---|---|---|---|---|
+| Gemini es | 38 | 17 runes | 1000 ms | 37 of 38 | 0 |
+| Gemini gu | 38 | 11 runes | 999 ms | 37 of 38 | 0 |
+| OpenAI es | 126 | 4 runes | 208 ms | 93 of 126 | 0 |
+| OpenAI gu | 149 | 2 runes | 180 ms | 60 of 149 | **40** |
+
+Gemini keeps its one-second clock and its leading spaces in both languages, so
+`IdleCommitSeconds` and the join rule hold as measured for Korean and English.
+OpenAI's Gujarati pieces split syllables: a vowel sign or the tail of a
+conjunct (`"ત"`, `"્ર"`, `"ૈ"`) arrives as its own piece. Word-piece mode
+concatenates them directly; `join` — used for a session's first piece — now
+never puts a space before a mark, which would draw the sign on a dotted circle.
+
+### What changed in the text handling, and why
+
+- **Sentence ends.** `endsWithAbbreviation` stripped combining marks as
+  punctuation, so `છે.` — "is", the commonest Gujarati sentence end — became
+  the one letter `છ`, read as an initial: `looksFinished("સમગ્ર વેચાણ 14% વધ્યું
+  છે.")` was false. Korean `해.` and `돼.` had the same defect already. An
+  initial is now one *cased* letter. (Keeping the marks in the strip was tried too; with
+  the cased rule it changed nothing, and it made a decomposed `É.` stop
+  reading as an initial, so it was taken back out.) `sra`/`srta` were added as Spanish titles;
+  `ud` was not, because "Gracias a Ud." ends sentences. Known cost: `ડૉ.`
+  (Dr.) ends a sentence.
+- **Handover sentence match.** `bigrams` now keeps marks and NFC-normalises.
+  Dice over two Gemini sessions per language, 50 s each:
+
+  | | same-source p10 | median | unrelated p90 | max |
+  |---|---|---|---|---|
+  | Gemini gu, letters only | 0.42 | 0.88 | 0.20 | 0.28 |
+  | Gemini gu, with marks | 0.53 | 0.93 | 0.21 | 0.34 |
+  | Gemini es | 0.48 | 0.86 | 0.40 | 0.43 |
+  | OpenAI gu, with marks | 0.17 | 0.40 | 0.19 | 0.27 |
+  | OpenAI es | 0.48 | 0.74 | 0.38 | 0.46 |
+
+  `HandoverMatch` (0.5) was **not** re-tuned. Gemini Gujarati is now as well
+  separated as Korean was. Spanish's margin is thin (unrelated sentences reach
+  0.46), with the digit guard as the backstop. OpenAI Gujarati sentences from
+  two sessions differ so much that the match will rarely pass: its handovers
+  will mostly fall back to the deadline — no words lost, a later switch.
+- **Wrapping.** A word too long for a line used to break between runes, which
+  can split a vowel sign from its consonant. It now breaks between clusters
+  (base + marks, held across a virama or ZWJ).
+
+### Rendering and the tab bar
+
+The software painter draws Gujarati correctly — matra reordering and
+conjuncts — in the built-in font through system fallback; Spanish accents and
+`¿` are fine. Nine tabs overflowed the bar at 600 px; a bare AppTabs fits at
+640, and the dialog spends 32 on padding, hence 720.
+
+### Not measured
+
+`DisplayHistoryFactor` for Gujarati's shorter fragments; a real Gujarati or
+Spanish speaker rather than synthetic speech; OpenAI's voice for either
+language across a reconnect; Windows.

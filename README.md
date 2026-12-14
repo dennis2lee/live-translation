@@ -115,6 +115,7 @@ an unsigned app, microphone permission, and what to do if something is off:
 | 🎵 **Music filter** | A pure-Go port of Google's YAMNet audio classifier, running on the device. No audio leaves the machine for it. |
 | 🔤 **Readable captions** | Fixed box, bottom-aligned text, and words drawn as they arrive, where they will stay — nothing is written twice, the rows already on screen keep their line breaks however long the talk runs and slide up rather than jump when a new row is needed, and the caption is on screen just before the translated voice says it (measured: about 0.7 s ahead on Gemini, 0.9 s on OpenAI). An optional "complete phrases only" mode shows each sentence at once instead, when it has ended. Clear-on-silence, and every colour, size and font adjustable — any installed font, collections included. |
 | 🔒 **Your key stays yours** | Kept in an encrypted file (which deters casual reading, but anyone with the app can decrypt it) or in the system keychain — never in a settings file, never in a log, never in a URL. |
+| 🌐 **Your language pair** | Korean and English by default; Spanish and Gujarati too. Choose the two languages in **Preferences → Translation** and keys `1` and `2` switch between them — Korean → Spanish and back, for example. The spoken language is detected, never chosen. OpenAI does not list Gujarati as an output language, and Gujarati output has not been checked by a Gujarati reader. |
 | 🪶 **Native and small** | Go and Fyne. One app, no Electron, no Python, no runtime to install. |
 
 ## 🤝 Choosing a provider
@@ -136,8 +137,8 @@ own. Set a budget alert with whichever you use.
 | Key | Action |
 |---|---|
 | `0` | Start / stop translating |
-| `1` | Korean → English |
-| `2` | English → Korean |
+| `1` | Korean → English — or key 1's direction of the pair in **Preferences → Translation** |
+| `2` | English → Korean — the reverse of key 1 |
 | `9` | Complete phrases only — each caption waits for its sentence to end, so it trails the voice |
 | `f` | Full screen |
 | `m` / `Space` | Mute the translation — captions and speech |

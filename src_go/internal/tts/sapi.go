@@ -137,6 +137,10 @@ func sampleFor(language string) string {
 		return "この声が翻訳を読み上げます。"
 	case "zh":
 		return "这个声音将朗读翻译。"
+	case "es":
+		return "Esta es la voz que leerá la traducción."
+	case "gu":
+		return "આ અવાજ અનુવાદ વાંચશે."
 	default:
 		return "This is the voice that will speak the translation."
 	}

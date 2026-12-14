@@ -97,6 +97,15 @@ type prefsDialog struct {
 	// tabs is the dialog's tab container, once show() has built it.
 	tabs *container.AppTabs
 
+	// The Translation tab (translationtab.go). pairSetting guards setPair
+	// against the Selects' OnChanged, which fires on programmatic changes too.
+	pairFrom, pairTo *widget.Select
+	pairSwap         *widget.Button
+	pairRows         [2]*pairRow
+	pairNote         *widget.Label
+	pairBox          *fyne.Container
+	pairSetting      bool
+
 	bgColour   *colourPick
 	boxColour  *colourPick
 	textColour *colourPick
@@ -222,9 +231,11 @@ func (w *Window) OpenPreferences() {
 // layout have to be changed together. prefsChrome is the tab bar plus the
 // Apply/OK/Cancel row.
 const (
-	// 600, not 560: the eighth tab (Filter) pushed the measured tab bar to
-	// 573 px. TestTheAssembledTabsFitTheDialog holds the proof.
-	prefsWidth  = 600
+	// 720, not 600: the ninth tab (Translation) put the bare tab bar at 640,
+	// which overflowed into Fyne's "…" menu at 600, and the dialog spends 32
+	// of its width on padding. TestTheAssembledTabsFitTheDialog and
+	// TestTheRealDialogShowsEveryTab hold the proof.
+	prefsWidth  = 720
 	prefsHeight = 480
 
 	// prefsChrome is the tab bar plus the Apply/OK/Cancel row. The bar half is
@@ -246,16 +257,7 @@ func (p *prefsDialog) show() {
 	// tallest and wrapping the labels that forced the width lets the whole
 	// dialog be smaller than any of its old tabs. TestNoTabOverflowsTheDialog
 	// keeps it that way.
-	tabs := container.NewAppTabs(
-		container.NewTabItem("API", p.connectionTab()),
-		container.NewTabItem("Input", p.inputTab()),
-		container.NewTabItem("Output", p.outputTab()),
-		container.NewTabItem("Captions", p.captionsTab()),
-		container.NewTabItem("Colours", p.coloursTab()),
-		container.NewTabItem("Filter", p.filterTab()),
-		container.NewTabItem("Words", p.vocabularyTab()),
-		container.NewTabItem("Behaviour", p.behaviourTab()),
-	)
+	tabs := container.NewAppTabs(p.tabItems()...)
 
 	// The presets folder is read again whenever the Words tab is shown, so a
 	// file written in an editor meanwhile appears; a pending Overwrite is put
@@ -288,6 +290,27 @@ func (p *prefsDialog) show() {
 	p.dialog.SetOnClosed(p.close)
 	p.dialog.Show()
 	p.startLevelMeter()
+}
+
+// tabItems builds every tab, in the order the bar shows them. The one list:
+// the size tests and openPrefs build from it too, so a tab added here is
+// measured without anyone remembering to add it there.
+//
+// Translation sits beside API because the two together decide what a session
+// is: who translates, and into what. It is also the tab a user setting up a
+// new language pair is looking for, which is not a reason to bury it.
+func (p *prefsDialog) tabItems() []*container.TabItem {
+	return []*container.TabItem{
+		container.NewTabItem("API", p.connectionTab()),
+		container.NewTabItem("Translation", p.translationTab()),
+		container.NewTabItem("Input", p.inputTab()),
+		container.NewTabItem("Output", p.outputTab()),
+		container.NewTabItem("Captions", p.captionsTab()),
+		container.NewTabItem("Colours", p.coloursTab()),
+		container.NewTabItem("Filter", p.filterTab()),
+		container.NewTabItem("Words", p.vocabularyTab()),
+		container.NewTabItem("Behaviour", p.behaviourTab()),
+	}
 }
 
 // close settles the background workers, so a dialog that is dismissed mid-test
@@ -337,6 +360,7 @@ func (p *prefsDialog) apiTab() fyne.CanvasObject {
 		// would be a rejected session and a key sent to the wrong company.
 		p.apiKey.SetText("")
 		p.showProviderKey()
+		p.refreshPairNote()
 	})
 	p.provider.SetSelected(config.ProviderMenuText[p.working.Provider])
 	p.showProviderKey()
@@ -1228,6 +1252,9 @@ func (p *prefsDialog) collect() config.Settings {
 	s.SaveTranscript = p.saveScript.Checked
 	s.TranscriptDir = p.transcriptDir.Text
 	s.DebugLogging = p.debugLogging.Checked
+	// The pair is in working already (setPair); the target follows it only
+	// when the pair itself changed — see targetAfterApply.
+	s.TargetLanguageCode = p.targetAfterApply()
 	return s.Clamped()
 }
 
@@ -1268,6 +1295,9 @@ func (p *prefsDialog) apply() {
 	p.working = next
 	p.dirty = true
 	p.win.applySettings(next)
+	if p.voiceSelect != nil && !sameCode(next.TargetLanguageCode, p.voiceTarget) {
+		p.loadVoices(next.TargetLanguageCode)
+	}
 }
 
 // forgetKey drops the key from everywhere this application put it.
@@ -1318,7 +1348,23 @@ func (p *prefsDialog) adoptExternal(old, now config.Settings) {
 		return
 	}
 	p.working = carryFields(p.working, now, changed)
-	p.original = carryFields(p.original, now, changed)
+	// Cancel puts back what was in force when the dialog opened, plus what
+	// was changed outside it since. A direction key is such a change — but
+	// only while the pair in force is the one Cancel restores: after an Apply
+	// brought in Spanish, the key's "es" means nothing under the original
+	// ko/en pair, and carrying it would have Cancel restore a target that is
+	// neither of the restored keys.
+	toOriginal := changed
+	if changed["TargetLanguageCode"] && !(sameCode(now.KeyFrom, p.original.KeyFrom) &&
+		sameCode(now.KeyTo, p.original.KeyTo)) {
+		toOriginal = map[string]bool{}
+		for f := range changed {
+			if f != "TargetLanguageCode" {
+				toOriginal[f] = true
+			}
+		}
+	}
+	p.original = carryFields(p.original, now, toOriginal)
 	p.showFields(now, changed)
 }
 
@@ -1389,6 +1435,13 @@ func (p *prefsDialog) showFields(s config.Settings, f map[string]bool) {
 	if f["Provider"] && p.provider != nil {
 		p.provider.SetSelected(config.ProviderMenuText[s.Provider])
 	}
+	if f["KeyFrom"] || f["KeyTo"] {
+		// Reset can move the pair while the dialog is open. Any pair being
+		// edited is replaced: the outside change wins, as everywhere here.
+		p.movePair(s.KeyFrom, s.KeyTo, !f["SpeechVoices"])
+	} else if f["TargetLanguageCode"] {
+		p.refreshPairPicture()
+	}
 	pick("AudioDeviceName", p.deviceSelect, &p.deviceNames, s.AudioDeviceName)
 	pick("OutputDeviceName", p.outputSelect, &p.outputNames, s.OutputDeviceName)
 	pick("NetworkAdapter", p.adapterSelect, &p.adapterNames, s.NetworkAdapter)
@@ -1403,7 +1456,7 @@ func (p *prefsDialog) showFields(s config.Settings, f map[string]bool) {
 			name, _ := p.selectedVoice()
 			p.working = p.working.WithVoiceFor(p.voiceTarget, name)
 		}
-		p.loadVoices(s.TargetLanguageCode)
+		p.loadVoices(p.targetAfterApply())
 	}
 	check("SilenceGate", p.silenceGate, s.SilenceGate)
 	check("MusicGate", p.musicGate, s.MusicGate)

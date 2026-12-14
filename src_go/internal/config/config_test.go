@@ -145,41 +145,145 @@ func TestSourceAndCaptionTermsAreSeparate(t *testing.T) {
 
 // --- direction ------------------------------------------------------------
 
-func TestDirectionTargetsAreBareLanguageCodes(t *testing.T) {
-	// The API rejects the region-qualified form. This is the constant that
-	// cost a debugging session in spike L1.
-	if got := DirectionTarget[KoreanToEnglish]; got != "en" {
-		t.Errorf("KO→EN target = %q, want %q", got, "en")
+// The API rejects the region-qualified form — the constant that cost a
+// debugging session in spike L1 — so every language a key can select is a
+// bare, lower-case code.
+func TestEveryLanguageIsABareCode(t *testing.T) {
+	if len(Languages) != 4 {
+		t.Errorf("%d languages; each one added is a measured claim (LANGUAGE_PAIR_PLAN.md)", len(Languages))
 	}
-	if got := DirectionTarget[EnglishToKorean]; got != "ko" {
-		t.Errorf("EN→KO target = %q, want %q", got, "ko")
+	seen := map[string]bool{}
+	for _, l := range Languages {
+		if l.Code != strings.ToLower(strings.TrimSpace(l.Code)) || strings.ContainsAny(l.Code, "-_") || l.Code == "" {
+			t.Errorf("%q is not a bare lower-case code", l.Code)
+		}
+		if seen[l.Code] {
+			t.Errorf("%q listed twice", l.Code)
+		}
+		seen[l.Code] = true
+		if l.Name == "" || l.Short == "" {
+			t.Errorf("%q has no name or label", l.Code)
+		}
+	}
+	for _, code := range []string{"ko", "en", "es", "gu"} {
+		if !seen[code] {
+			t.Errorf("%s missing", code)
+		}
+	}
+	if l, _ := LanguageFor("gu"); l.OpenAIOutput {
+		t.Error("OpenAI does not document Gujarati as an output language")
+	}
+}
+
+// A settings file written before the pair existed has no key_from/key_to:
+// Load unmarshals over Default(), and the defaults must be the bindings that
+// used to be fixed in code — 1 = Korean→English, 2 = English→Korean.
+func TestTheDefaultPairIsTheOldBindings(t *testing.T) {
+	s := Default()
+	if s.KeyTarget(1) != "en" || s.KeyTarget(2) != "ko" {
+		t.Errorf("key 1 → %q, key 2 → %q", s.KeyTarget(1), s.KeyTarget(2))
+	}
+	if got := s.DirectionMenuText(1); got != "Korean→English" {
+		t.Errorf("key 1 menu text %q", got)
+	}
+	if got := s.DirectionMenuText(2); got != "English→Korean" {
+		t.Errorf("key 2 menu text %q", got)
+	}
+	if got := s.DirectionLabel(); got != "KO→EN" {
+		t.Errorf("label %q", got)
+	}
+	if s.KeyTarget(3) != "" || s.KeyTarget(0) != "" {
+		t.Error("only keys 1 and 2 select a target")
+	}
+}
+
+func TestADifferentPair(t *testing.T) {
+	s := Default()
+	s.KeyFrom, s.KeyTo = "ko", "es"
+	if s.KeyTarget(1) != "es" || s.KeyTarget(2) != "ko" {
+		t.Errorf("key 1 → %q, key 2 → %q", s.KeyTarget(1), s.KeyTarget(2))
+	}
+	if got := s.DirectionMenuText(1); got != "Korean→Spanish" {
+		t.Errorf("key 1 %q", got)
+	}
+	if got := s.DirectionMenuText(2); got != "Spanish→Korean" {
+		t.Errorf("key 2 %q", got)
+	}
+	s.TargetLanguageCode = "es"
+	if got, key := s.DirectionLabel(), s.ActiveKey(); got != "KO→ES" || key != 1 {
+		t.Errorf("target es: label %q, key %d", got, key)
+	}
+	s.TargetLanguageCode = "ko"
+	if got, key := s.DirectionLabel(), s.ActiveKey(); got != "ES→KO" || key != 2 {
+		t.Errorf("target ko: label %q, key %d", got, key)
+	}
+	// A target belonging to neither key — a hand-edited file — is labelled by
+	// itself and ticks no key.
+	s.TargetLanguageCode = "ja"
+	if got, key := s.DirectionLabel(), s.ActiveKey(); got != "→JA" || key != 0 {
+		t.Errorf("target ja: label %q, key %d", got, key)
+	}
+	s.TargetLanguageCode = ""
+	if got := s.DirectionLabel(); got != "→?" {
+		t.Errorf("empty target: label %q", got)
+	}
+	// Codes compare as the table spells them: an old file holding " EN " is
+	// still key 1 of the default pair.
+	d := Default()
+	d.TargetLanguageCode = " EN "
+	if got := d.DirectionLabel(); got != "KO→EN" {
+		t.Errorf("target \" EN \": label %q", got)
 	}
 }
 
 // Fyne renders an arrow with spaces around it as arrow-plus-tofu. Spike F2.
 func TestDirectionLabelsHaveNoSpacesAroundTheArrow(t *testing.T) {
-	for direction, label := range DirectionLabel {
-		if strings.Contains(label, " →") || strings.Contains(label, "→ ") {
-			t.Errorf("%s label %q has a space next to the arrow", direction, label)
+	for _, from := range Languages {
+		for _, to := range Languages {
+			if from.Code == to.Code {
+				continue
+			}
+			s := Default()
+			s.KeyFrom, s.KeyTo = from.Code, to.Code
+			for _, target := range []string{to.Code, from.Code, "fr"} {
+				s.TargetLanguageCode = target
+				for _, text := range []string{s.DirectionLabel(), s.DirectionMenuText(1), s.DirectionMenuText(2)} {
+					if strings.Contains(text, " →") || strings.Contains(text, "→ ") {
+						t.Errorf("%q has a space next to the arrow", text)
+					}
+				}
+			}
 		}
-	}
-	if got := DirectionLabelFor("fr"); strings.Contains(got, "→ ") {
-		t.Errorf("fallback label %q has a space next to the arrow", got)
 	}
 }
 
-func TestDirectionLookup(t *testing.T) {
-	if d, ok := DirectionForTarget(" EN "); !ok || d != KoreanToEnglish {
-		t.Errorf("DirectionForTarget(\" EN \") = %v, %v", d, ok)
+// A pair that is not two different languages from the table falls back to
+// the default; a valid one is respelled as the table spells it, so "ES " is
+// never what reaches the API.
+func TestThePairIsClamped(t *testing.T) {
+	cases := []struct{ from, to, wantFrom, wantTo string }{
+		{"ko", "es", "ko", "es"},
+		{" GU", "ES ", "gu", "es"},
+		{"ko", "ko", DefaultKeyFrom, DefaultKeyTo},
+		{"ko", "fr", DefaultKeyFrom, DefaultKeyTo},
+		{"", "", DefaultKeyFrom, DefaultKeyTo},
+		{"es", "en-US", DefaultKeyFrom, DefaultKeyTo},
 	}
-	if _, ok := DirectionForTarget("fr"); ok {
-		t.Error("fr should not match a preset")
+	for _, c := range cases {
+		s := Default()
+		s.KeyFrom, s.KeyTo = c.from, c.to
+		got := s.Clamped()
+		if got.KeyFrom != c.wantFrom || got.KeyTo != c.wantTo {
+			t.Errorf("(%q, %q) clamped to (%q, %q), want (%q, %q)",
+				c.from, c.to, got.KeyFrom, got.KeyTo, c.wantFrom, c.wantTo)
+		}
 	}
-	if got := DirectionLabelFor("fr"); got != "→FR" {
-		t.Errorf("DirectionLabelFor(fr) = %q", got)
-	}
-	if got := DirectionLabelFor(""); got != "→?" {
-		t.Errorf("DirectionLabelFor(\"\") = %q", got)
+	// Clamping never moves the target into the pair: a hand-edited "ja" keeps
+	// working, labelled →JA. Only an Apply that changes the pair moves it.
+	s := Default()
+	s.TargetLanguageCode = "ja"
+	if got := s.Clamped().TargetLanguageCode; got != "ja" {
+		t.Errorf("target clamped to %q", got)
 	}
 }
 

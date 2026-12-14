@@ -213,7 +213,7 @@ func TestSettingsChangeKeepsUndrainedLines(t *testing.T) {
 // Direction changes come with their label, and the label must be renderable.
 func TestSetDirectionUpdatesTargetAndHint(t *testing.T) {
 	w := newTestWindow(t)
-	w.SetDirection(config.EnglishToKorean)
+	w.SetDirectionKey(2)
 	if w.settings.TargetLanguageCode != "ko" {
 		t.Errorf("target = %q", w.settings.TargetLanguageCode)
 	}

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // SentenceEnders are the characters that end a sentence.
@@ -603,9 +605,13 @@ func (b *Buffer) endsASentence() bool { return looksFinished(b.pending) }
 // same reason: they end sentences far more often than they abbreviate.
 // "The answer is no." would not settle on its full stop, and waited out the
 // idle timer — which is precisely the defect the list was written to remove.
+//
+// Spanish (1.18.0): "sra" and "srta" — "La Sra." is a title, almost never a
+// sentence end. Not "ud"/"uds": "Gracias a Ud." ends sentences.
 var abbreviations = map[string]bool{
 	"dr": true, "mr": true, "mrs": true, "ms": true, "prof": true,
 	"rev": true, "fr": true, "st": true, "jr": true, "sr": true, "vs": true,
+	"sra": true, "srta": true,
 }
 
 // endsWithAbbreviation reports whether the full stop at the end belongs to an
@@ -626,17 +632,32 @@ func endsWithAbbreviation(settled string) bool {
 	}
 	word := fields[len(fields)-1]
 	// Strip anything that is not part of the word itself, so ("Dr. and (Dr.
-	// are recognised too.
+	// are recognised too. This strips combining marks as well — a Gujarati
+	// vowel sign is Mn/Mc, not a letter, so "છે." becomes "છ" here — which is
+	// harmless only because of the cased-letter rule below, and keeps a
+	// decomposed "É." an initial, like the composed one.
 	word = strings.TrimFunc(word, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 	if word == "" {
 		return false
 	}
-	// A single letter is an initial — "J. Smith", not the end of a sentence.
+	// A single letter is an initial — "J. Smith", not the end of a sentence —
+	// but only in a script with case. Hangul and Gujarati have none, and there
+	// a one-syllable last word is an ordinary word: "해.", "છે." — "is", the
+	// commonest Gujarati sentence end, which read as an initial until 1.18.0
+	// and never settled a line. Lower-case counts as cased, so the "p." of
+	// Spanish "a las 3 p. m." does not end the sentence; its closing "m."
+	// does, below. Other one-letter endings — "siglo X.", "Plan B." — still
+	// wait for the idle timer, as they always did.
+	if word == "m" && len(fields) >= 2 {
+		if prev := strings.ToLower(fields[len(fields)-2]); prev == "a." || prev == "p." {
+			return false
+		}
+	}
 	if utf8.RuneCountInString(word) == 1 {
 		r, _ := utf8.DecodeRuneInString(word)
-		return unicode.IsLetter(r)
+		return unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r)
 	}
 	return abbreviations[strings.ToLower(word)]
 }
@@ -933,7 +954,19 @@ func join(left, right string) string {
 	}
 	first, _ := utf8.DecodeRuneInString(right)
 	last, _ := utf8.DecodeLastRuneInString(left)
-	if strings.ContainsRune(",.?!;:%)]}'\"", first) || strings.ContainsRune("([{-'", last) {
+	if strings.ContainsRune(",.?!;:%)]}'\"", first) || strings.ContainsRune("([{-'¿¡", last) {
+		return left + right
+	}
+	// A fragment that starts with a combining mark — a Gujarati vowel sign or
+	// virama left over from a word split across fragments — belongs to the
+	// letter before it. A space there detaches the mark, which is drawn on a
+	// dotted circle.
+	if unicode.IsMark(first) {
+		return left + right
+	}
+	// Nor after a virama or a zero-width joiner: both bind the next letter
+	// into a conjunct, and OpenAI sends conjunct halves as separate pieces.
+	if last == '\u200D' || norm.NFC.PropertiesString(string(last)).CCC() == 9 {
 		return left + right
 	}
 	if isCJK(last) && isCJK(first) {

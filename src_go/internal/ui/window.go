@@ -273,9 +273,9 @@ func (w *Window) bindKeysOn(c fyne.Canvas) {
 		case '0':
 			w.ToggleTranslation()
 		case '1':
-			w.SetDirection(config.KoreanToEnglish)
+			w.SetDirectionKey(1)
 		case '2':
-			w.SetDirection(config.EnglishToKorean)
+			w.SetDirectionKey(2)
 		case '9':
 			w.ToggleCompletePhrases()
 		}
@@ -429,6 +429,7 @@ func (w *Window) applySettings(next config.Settings) {
 	if next.Fullscreen != old.Fullscreen {
 		w.applyFullScreen(next.Fullscreen)
 	}
+	w.noteDirection(old)
 	w.applySessionChanges(old)
 }
 
@@ -456,27 +457,45 @@ func (w *Window) ToggleTranslation() {
 	}
 }
 
-// SetDirection changes the direction preset (1 = KO→EN, 2 = EN→KO).
+// SetDirectionKey selects key 1's or key 2's direction from the pair set in
+// Preferences→Translation (by default 1 = KO→EN, 2 = EN→KO).
 //
 // The target language is fixed when the session connects, so a live session
 // reconnects the translator only. Audio capture and the ring buffer keep
-// running, so nothing is lost in the gap.
-func (w *Window) SetDirection(direction config.Direction) {
-	target := config.DirectionTarget[direction]
-	if target == w.settings.TargetLanguageCode {
+// running, so nothing is lost in the gap. The hint and the transcript note
+// come from applySettings, which sees every change of label.
+func (w *Window) SetDirectionKey(key int) {
+	target := w.settings.KeyTarget(key)
+	if target == "" {
+		return
+	}
+	if w.settings.KeyForTarget(w.settings.TargetLanguageCode) == key {
 		w.announceDirection() // still show it when re-selecting the same direction
 		return
 	}
 	w.update(func(s *config.Settings) { s.TargetLanguageCode = target })
-	if w.state == translator.StateIdle {
-		w.announceDirection()
-	}
 }
 
 func (w *Window) announceDirection() {
 	if w.settings.ShowDirectionHint {
-		w.view.ShowHint(config.DirectionLabelFor(w.settings.TargetLanguageCode), 0)
+		w.view.ShowHint(w.settings.DirectionLabel(), 0)
 	}
+}
+
+// noteDirection is the one place a change of direction label is said: on
+// screen, and in the transcript of a running session. It fires on a key
+// press and on a Preferences change of pair that leaves the target where it
+// was but renames it ("KO→EN" becoming "ES→EN"), idle or running — and on
+// nothing else.
+func (w *Window) noteDirection(old config.Settings) {
+	label := w.settings.DirectionLabel()
+	if label == old.DirectionLabel() {
+		return
+	}
+	if w.writer != nil {
+		w.writer.NoteDirection(label, time.Since(w.startedAt).Seconds())
+	}
+	w.announceDirection()
 }
 
 // ToggleCompletePhrases flips the mode and says so under the caption box, in
@@ -526,13 +545,6 @@ func (w *Window) applySessionChanges(old config.Settings) {
 		})
 	}
 	if sessionNeedsRestart(old, next) {
-		if old.TargetLanguageCode != next.TargetLanguageCode {
-			if w.writer != nil {
-				w.writer.NoteDirection(config.DirectionLabelFor(next.TargetLanguageCode),
-					time.Since(w.startedAt).Seconds())
-			}
-			w.announceDirection()
-		}
 		w.restartTranslator()
 	}
 }

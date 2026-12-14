@@ -1,0 +1,13 @@
+# gu_fixture.wav is not read from a script. It is Gemini's own Gujarati
+# speech (gemini-3.5-live-translate-preview translating ko_fixture.wav into gu,
+# recorded with spikes/v3_voiceid on 2026-12-13), converted to 16 kHz mono.
+# There is no Gujarati voice on macOS. The text below is OpenAI's transcription
+# of the first 25 s (spikes/l2_languages), not checked by a Gujarati reader.
+# Audio is never committed (.gitignore). Regenerate it with, from src_go/:
+#   go run ./spikes/v3_voiceid -fixture ../spikes/fixtures/ko_fixture.wav \
+#       -seconds 45 -target gu -outdir /tmp/gu
+#   afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/gu/s01_t01.wav \
+#       ../spikes/fixtures/gu_fixture.wav
+# A new run is a different recording: the model's voice and wording vary.
+
+नमस्ते। आजे त्रैमासिक परिणामોની બેઠક શરૂ કરીશું. પહેલા ત્રીજા ક્વાર્ટરના વેચાણથી શરૂ કરીશું. સમગ્ર વેચાણ ગયા વર્ષના સમાન સમયગાળા કરતા ચૌદ ટકા વધ્યું છે. જોકે સ્થાનિક બજારને ધ્યાનમાં રાખીએ તો વૃદ્ધિ થોડી ધીમી પડી છે. વિદેશી વેચાણનો હિસ્સો પહેલીવાર અડધાથી વધુ થયો

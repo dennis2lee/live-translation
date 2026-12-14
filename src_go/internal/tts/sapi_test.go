@@ -163,3 +163,18 @@ func decodeBase64(t *testing.T, s string) []byte {
 	}
 	return raw
 }
+
+// The languages the number keys can switch into since 1.18.0 each have a
+// sample in their own language, so a Spanish or Gujarati voice is judged on
+// its own language.
+func TestTheNewLanguagesHaveTheirOwnSample(t *testing.T) {
+	en := sampleFor("en-US")
+	for _, lang := range []string{"es-ES", "es-MX", "gu-IN"} {
+		if got := sampleFor(lang); got == en {
+			t.Errorf("sampleFor(%q) is the English sample", lang)
+		}
+	}
+	if sampleFor("es-ES") != sampleFor("es_MX") {
+		t.Error("Spanish regions get different samples")
+	}
+}

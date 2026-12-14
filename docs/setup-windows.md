@@ -145,8 +145,8 @@ You can also change the input later from **Settings → Audio Input**.
 | Key | What it does |
 |---|---|
 | **0** | Start or stop translating |
-| **1** | Korean → English |
-| **2** | English → Korean |
+| **1** | Korean → English (change the pair in Preferences → Translation) |
+| **2** | English → Korean (always the reverse of 1) |
 | **9** | Show only finished phrases (steadier, a beat later) |
 | **f** | Full screen on and off |
 | **m** or **Space** | Mute the translation — captions and speech — and again to unmute |

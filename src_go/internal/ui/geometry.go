@@ -5,6 +5,7 @@ import (
 	"unicode"
 
 	"fyne.io/fyne/v2"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 )
@@ -152,18 +153,56 @@ func (f Face) Wrap(text string, fontSize, maxWidth float32) []string {
 			line.WriteString(strings.TrimLeft(word, " "))
 			continue
 		}
-		// Nor on a line of its own — break it between runes.
-		for _, r := range word {
-			next := line.String() + string(r)
+		// Nor on a line of its own — break it between clusters, never inside
+		// one: a Gujarati vowel sign split from its consonant is drawn on a
+		// dotted circle, and a conjunct split after its virama shows the
+		// virama instead of joining.
+		for _, c := range clusters(word) {
+			next := line.String() + c
 			if measure(strings.TrimSpace(next), fontSize) > maxWidth &&
 				strings.TrimSpace(line.String()) != "" {
 				flush()
 			}
-			line.WriteRune(r)
+			line.WriteString(c)
 		}
 	}
 	flush()
 	return out
+}
+
+// clusters splits a word into the pieces a line may break between: a base
+// character with every combining mark after it, held to the next character
+// across a virama (canonical combining class 9, which joins two consonants
+// into a conjunct) or a zero-width joiner. Not full grapheme segmentation —
+// it covers what the languages in config.Languages produce, and every other
+// rune is a cluster of its own, as before.
+func clusters(word string) []string {
+	var out []string
+	start, prev := 0, rune(-1)
+	for i, r := range word {
+		if i > 0 && !joinsPrevious(prev, r) {
+			out = append(out, word[start:i])
+			start = i
+		}
+		prev = r
+	}
+	if start < len(word) {
+		out = append(out, word[start:])
+	}
+	return out
+}
+
+const (
+	zwnj = '\u200C'
+	zwj  = '\u200D'
+)
+
+// joinsPrevious reports whether r belongs to the cluster prev ends.
+func joinsPrevious(prev, r rune) bool {
+	if unicode.IsMark(r) || r == zwj || r == zwnj {
+		return true
+	}
+	return prev == zwj || norm.NFC.PropertiesString(string(prev)).CCC() == 9
 }
 
 // splitKeepingSpaces splits into words, keeping each word's leading space so a

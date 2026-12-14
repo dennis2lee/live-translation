@@ -34,7 +34,9 @@ type menuBar struct {
 	sourceText     *fyne.MenuItem
 	fullscreen     *fyne.MenuItem
 
-	directions map[config.Direction]*fyne.MenuItem
+	// directions is keyed by number key, 1 and 2: their labels follow the
+	// pair set in Preferences→Translation.
+	directions map[int]*fyne.MenuItem
 	positions  map[config.BoxPosition]*fyne.MenuItem
 	fontSizes  map[int]*fyne.MenuItem
 	lineCounts map[int]*fyne.MenuItem
@@ -45,7 +47,7 @@ type menuBar struct {
 func newMenuBar(w *Window) *menuBar {
 	m := &menuBar{
 		win:        w,
-		directions: map[config.Direction]*fyne.MenuItem{},
+		directions: map[int]*fyne.MenuItem{},
 		positions:  map[config.BoxPosition]*fyne.MenuItem{},
 		fontSizes:  map[int]*fyne.MenuItem{},
 		lineCounts: map[int]*fyne.MenuItem{},
@@ -83,12 +85,10 @@ func newMenuBar(w *Window) *menuBar {
 
 	// --- Settings ---
 	var directionItems []*fyne.MenuItem
-	for i, direction := range []config.Direction{config.KoreanToEnglish, config.EnglishToKorean} {
-		d := direction
-		item := fyne.NewMenuItem(fmt.Sprintf("%s (%d)", config.DirectionMenuText[d], i+1), func() {
-			w.SetDirection(d)
-		})
-		m.directions[d] = item
+	for _, key := range []int{1, 2} {
+		k := key
+		item := fyne.NewMenuItem(directionItemLabel(w.settings, k), func() { w.SetDirectionKey(k) })
+		m.directions[k] = item
 		directionItems = append(directionItems, item)
 	}
 	directionMenu := fyne.NewMenuItem("Direction", nil)
@@ -238,9 +238,12 @@ func (m *menuBar) sync() {
 	m.sourceText.Checked = s.ShowSourceText
 	m.fullscreen.Checked = s.Fullscreen
 
-	current, known := config.DirectionForTarget(s.TargetLanguageCode)
-	for direction, item := range m.directions {
-		item.Checked = known && direction == current
+	// Relabelled here rather than rebuilt: MainMenu.Refresh re-sets the native
+	// menu, as it already does for the status line above.
+	active := s.ActiveKey()
+	for key, item := range m.directions {
+		item.Label = directionItemLabel(s, key)
+		item.Checked = key == active
 	}
 	for position, item := range m.positions {
 		item.Checked = position == s.Position()
@@ -252,6 +255,11 @@ func (m *menuBar) sync() {
 		item.Checked = n == s.MaxLines
 	}
 	m.menu.Refresh()
+}
+
+// directionItemLabel is a direction menu item: "Korean→Spanish (1)".
+func directionItemLabel(s config.Settings, key int) string {
+	return fmt.Sprintf("%s (%d)", s.DirectionMenuText(key), key)
 }
 
 // syncActions is the Window-side name, so the call sites read like the Python

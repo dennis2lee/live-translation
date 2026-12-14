@@ -14,17 +14,6 @@ import (
 	"github.com/dennis2lee/live-translation/src_go/internal/transcript"
 )
 
-// Direction is a translation direction preset.
-//
-// The Live API's TranslationConfig has no source-language field — the model
-// detects it. A "direction" therefore reduces to a target language.
-type Direction string
-
-const (
-	KoreanToEnglish Direction = "ko2en"
-	EnglishToKorean Direction = "en2ko"
-)
-
 // BoxPosition is where the caption box sits vertically.
 type BoxPosition string
 
@@ -39,57 +28,6 @@ var BoxPositionMenuText = map[BoxPosition]string{
 	BoxTop:    "Top",
 	BoxCenter: "Middle",
 	BoxBottom: "Bottom",
-}
-
-// DirectionTarget maps a preset to the BCP-47 code the API wants.
-//
-// These are bare language codes on purpose. The API rejects the
-// region-qualified form — "en-US" is refused as an invalid argument, and
-// refused a second after setupComplete, so it looks like an SDK fault rather
-// than a bad code. See src_go/spikes/RESULTS.md.
-var DirectionTarget = map[Direction]string{
-	KoreanToEnglish: "en",
-	EnglishToKorean: "ko",
-}
-
-// DirectionLabel is the overlay text.
-//
-// No spaces around the arrow: Fyne 2.8 renders "KO → EN" as an arrow followed
-// by a replacement glyph, while "KO→EN" is correct. Measured in spike F2.
-var DirectionLabel = map[Direction]string{
-	KoreanToEnglish: "KO→EN",
-	EnglishToKorean: "EN→KO",
-}
-
-// DirectionMenuText is the menu wording.
-var DirectionMenuText = map[Direction]string{
-	KoreanToEnglish: "Korean→English",
-	EnglishToKorean: "English→Korean",
-}
-
-// DirectionForTarget returns the preset for a target language, and whether it
-// is one of them.
-func DirectionForTarget(targetLanguageCode string) (Direction, bool) {
-	code := strings.ToLower(strings.TrimSpace(targetLanguageCode))
-	for direction, target := range DirectionTarget {
-		if target == code {
-			return direction, true
-		}
-	}
-	return "", false
-}
-
-// DirectionLabelFor is the overlay label, falling back to just the target for
-// languages that are not one of the presets.
-func DirectionLabelFor(targetLanguageCode string) string {
-	if direction, ok := DirectionForTarget(targetLanguageCode); ok {
-		return DirectionLabel[direction]
-	}
-	code := strings.TrimSpace(targetLanguageCode)
-	if code == "" {
-		code = "?"
-	}
-	return "→" + strings.ToUpper(code)
 }
 
 // Keychain identifiers, shared with the Python build so both find the same key.
@@ -292,9 +230,19 @@ type Settings struct {
 	// Provider is the translation service. Absent from settings files written
 	// before it existed, which therefore keep Gemini — Default() is what Load
 	// unmarshals into.
-	Provider           Provider `json:"provider"`
-	TargetLanguageCode string   `json:"target_language_code"`
-	EchoTargetLanguage bool     `json:"echo_target_language"`
+	Provider Provider `json:"provider"`
+
+	// TargetLanguageCode is the direction in force: the language the captions
+	// come out in. Keys 1 and 2 set it from the pair below.
+	TargetLanguageCode string `json:"target_language_code"`
+
+	// KeyFrom and KeyTo are key 1's direction, codes from Languages; key 2 is
+	// the reverse. Absent from files written before 1.18.0, which therefore
+	// keep ko→en — the bindings that used to be fixed in code.
+	KeyFrom string `json:"key_from"`
+	KeyTo   string `json:"key_to"`
+
+	EchoTargetLanguage bool `json:"echo_target_language"`
 
 	// CaptionPolicy is fixed to A by measurement (spikes/RESULTS.md):
 	// fragments arrive incrementally, median 14 chars, about once per second.
@@ -332,6 +280,8 @@ func Default() Settings {
 		AdaptiveSessionPrep: true,
 		WarmHandover:        true,
 		TargetLanguageCode:  "en",
+		KeyFrom:             DefaultKeyFrom,
+		KeyTo:               DefaultKeyTo,
 		CaptionPolicy:       string(captions.PolicyIncremental),
 	}
 }
@@ -456,6 +406,7 @@ func (s Settings) Clamped() Settings {
 	if strings.TrimSpace(s.TargetLanguageCode) == "" {
 		out.TargetLanguageCode = "en"
 	}
+	out.clampPair()
 	switch captions.Policy(s.CaptionPolicy) {
 	case captions.PolicyAuto, captions.PolicyIncremental, captions.PolicyUtterance:
 	default:

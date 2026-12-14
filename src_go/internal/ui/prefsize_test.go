@@ -5,6 +5,8 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 )
 
 // tabsOf builds every tab the dialog shows, in the order show() builds them.
@@ -15,19 +17,17 @@ func tabsOf(t *testing.T) []struct {
 	t.Helper()
 	w := newTestWindow(t)
 	p := openPrefs(t, w)
-	return []struct {
+	var out []struct {
 		name string
 		obj  fyne.CanvasObject
-	}{
-		{"API", p.connectionTab()},
-		{"Input", p.inputTab()},
-		{"Output", p.outputTab()},
-		{"Captions", p.captionsTab()},
-		{"Colours", p.coloursTab()},
-		{"Filter", p.filterTab()},
-		{"Words", p.vocabularyTab()},
-		{"Behaviour", p.behaviourTab()},
 	}
+	for _, item := range p.tabItems() {
+		out = append(out, struct {
+			name string
+			obj  fyne.CanvasObject
+		}{item.Text, item.Content})
+	}
+	return out
 }
 
 // The dialog is exactly as large as its largest tab, so a single overgrown tab
@@ -80,16 +80,7 @@ func TestLongLabelsWrap(t *testing.T) {
 func TestTheAssembledTabsFitTheDialog(t *testing.T) {
 	w := newTestWindow(t)
 	p := openPrefs(t, w)
-	tabs := container.NewAppTabs(
-		container.NewTabItem("API", p.connectionTab()),
-		container.NewTabItem("Input", p.inputTab()),
-		container.NewTabItem("Output", p.outputTab()),
-		container.NewTabItem("Captions", p.captionsTab()),
-		container.NewTabItem("Colours", p.coloursTab()),
-		container.NewTabItem("Filter", p.filterTab()),
-		container.NewTabItem("Words", p.vocabularyTab()),
-		container.NewTabItem("Behaviour", p.behaviourTab()),
-	)
+	tabs := container.NewAppTabs(p.tabItems()...)
 	m := tabs.MinSize()
 	t.Logf("assembled tabs %.0f x %.0f (dialog %d x %d)", m.Width, m.Height, prefsWidth, prefsHeight)
 
@@ -98,5 +89,52 @@ func TestTheAssembledTabsFitTheDialog(t *testing.T) {
 	}
 	if m.Height > float32(prefsHeight) {
 		t.Errorf("the tabs need %.0f px of height, dialog is %d", m.Height, prefsHeight)
+	}
+}
+
+// overflowShown reports whether the tab bar has pushed tabs into Fyne's "…"
+// menu: the bar's one button with an icon and no text, visible.
+func overflowShown(t *testing.T, tabs *container.AppTabs) bool {
+	t.Helper()
+	var walk func(objs []fyne.CanvasObject) bool
+	walk = func(objs []fyne.CanvasObject) bool {
+		for _, o := range objs {
+			if b, ok := o.(*widget.Button); ok && b.Text == "" && b.Icon != nil {
+				return b.Visible()
+			}
+			if c, ok := o.(*fyne.Container); ok && walk(c.Objects) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(test.WidgetRenderer(tabs).Objects())
+}
+
+// The bar of the dialog itself, laid out at the size the dialog gives it.
+// AppTabs.MinSize does not count tabs it has moved into the "…" menu, so the
+// assembled-tabs test above cannot see an overflow — this one can: nine tabs
+// overflowed at 600 px.
+func TestTheRealDialogShowsEveryTab(t *testing.T) {
+	w := newTestWindow(t)
+	w.win.Resize(fyne.NewSize(1280, 800))
+	w.OpenPreferences()
+	p := w.prefs
+	t.Cleanup(func() { p.dialog.Hide() })
+	if p.tabs.Size().Width <= 0 {
+		t.Fatal("setup: the dialog did not lay its tabs out")
+	}
+	t.Logf("tab bar laid out at %.0f px", p.tabs.Size().Width)
+	if overflowShown(t, p.tabs) {
+		t.Errorf("tabs overflow into the … menu at %.0f px", p.tabs.Size().Width)
+	}
+
+	// Near-miss: one tab title made long enough to overflow, so the check
+	// above is known to see an overflow when there is one.
+	last := p.tabs.Items[len(p.tabs.Items)-1]
+	last.Text = "Behaviour and everything else besides"
+	p.tabs.Refresh()
+	if !overflowShown(t, p.tabs) {
+		t.Error("near-miss: a far wider bar did not overflow, so the check sees nothing")
 	}
 }
