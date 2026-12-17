@@ -75,19 +75,48 @@ var (
 	HandoverReserve = 5 * time.Second
 
 	// ProactiveHandoverAfter is when, on Gemini, a session's warm handover
-	// starts without waiting for go_away. The server warns about nine minutes
-	// in with 50 s of grace, and the handover then had at most 45 s to find a
-	// shared pause — measured waits ran to 23.8 s, and a wait that ran out
-	// switched mid-sentence. Starting at eight minutes gives the same search
-	// a minute more before the warning, and the warning's own budget after
-	// it.
-	ProactiveHandoverAfter = 8 * time.Minute
+	// starts without waiting for go_away: five minutes before
+	// GeminiSessionLimit. Waiting for the warning left the handover at most
+	// 45 s to find a shared pause — measured waits ran to 23.8 s, and a wait
+	// that ran out switched mid-sentence. Until 1.19.0 the model ended a
+	// session about nine minutes in and this was eight.
+	ProactiveHandoverAfter = 55 * time.Minute
 
-	// ProactiveMaxWait caps an early handover's wait for a pause if no
-	// warning ever comes. It only matters if the server stops ending sessions
-	// on its usual schedule; the warning, when it comes, sets the real
-	// deadline.
-	ProactiveMaxWait = 3 * time.Minute
+	// ProactiveMaxWait caps an early handover's wait for a pause. The wait
+	// also never runs past GeminiSessionLimit − ProactiveSwitchMargin of the
+	// session's age, which is the binding limit when the replacement was
+	// slow to open; a warning that states its grace sets an earlier deadline
+	// when it ends sooner. Two sessions are billed for the length of the
+	// wait; measured waits for a pause were 6.5–23.8 s.
+	ProactiveMaxWait = 4*time.Minute + 30*time.Second
+
+	// ProactiveMinWait is the least an early wait is worth starting with.
+	// A replacement needs its warm-up (3.3–5.2 s measured on the 3.5 model)
+	// and HandoverWarm before a pause can be judged; with less left than
+	// this the early replacement is dropped rather than forced in cold.
+	ProactiveMinWait = 10 * time.Second
+
+	// ProactiveSwitchMargin is how far before GeminiSessionLimit an early
+	// handover's wait ends, pause or not.
+	ProactiveSwitchMargin = 30 * time.Second
+
+	// ProactiveRetry is how long after a failed early handover — a
+	// replacement that would not open or died warming — the next one starts.
+	// Until 1.19.0 a failure waited for the server's warning, which the 3.5
+	// model sent a minute later; Gemini 4's is not known to come at all.
+	ProactiveRetry = 30 * time.Second
+
+	// GeminiSessionLimit is how long Google states a gemini-4-live-translate
+	// session lasts. ProactiveHandoverAfter and the waits above are placed
+	// against it; the server's go_away, if it comes sooner, still wins.
+	GeminiSessionLimit = 60 * time.Minute
+
+	// GeminiSelfWarning is how far before GeminiSessionLimit a Gemini
+	// session that the server has not warned warns itself, warm handover on
+	// or off — OpenAI's rule, for the same reason: the limit may arrive with
+	// no warning. The swap then takes the warned path (retirement, adaptive
+	// prep, a last warm handover) instead of the session being cut.
+	GeminiSelfWarning = time.Minute
 
 	// handoverPoll is how often the supervisor looks for the moment. A pause
 	// lasts a second or two, so this has to be fine-grained, unlike prepPoll.
@@ -127,7 +156,7 @@ func (t *Translator) handOver(ctx context.Context, old *sessionHolder) *sessionH
 	t.mu.Unlock()
 	// Taken now, not before the open: connecting can take up to
 	// OpenTimeout, and that time comes out of the server's grace too.
-	budget := ProactiveMaxWait
+	budget := earlyBudget(old.age())
 	switch {
 	case !early:
 		budget = max(handoverBudget(old.graceLeft()), 0)
@@ -145,6 +174,23 @@ func (t *Translator) handOver(ctx context.Context, old *sessionHolder) *sessionH
 			t.dropWarming(next)
 			return nil
 		}
+	}
+	// Only for an early wait nobody has warned about (an unwarned session is
+	// always an early one). Once the server has stated its grace the budget
+	// is the server's, the replacement is the best there will be, and
+	// dropping it only opened another, colder one (the red team's third
+	// round).
+	if !old.graceStated() && budget < min(ProactiveMinWait, ProactiveMaxWait) {
+		// Opening took nearly all of what was left before the limit. A
+		// forced switch to a replacement that has heard nothing would cut
+		// the old session off mid-sentence and leave the replacement's
+		// warm-up as silence; the self-warning's swap — a last warm try,
+		// else a cold swap that retires the old session to cover the
+		// start — is the better ending.
+		slog.Info("the early replacement opened too close to the session limit — dropping it",
+			"budget", budget.Round(time.Second))
+		t.dropWarming(next)
+		return nil
 	}
 	slog.Info("warming a replacement session", "budget", budget.Round(time.Second), "early", early)
 
@@ -242,6 +288,12 @@ func (t *Translator) claim(next *sessionHolder, quiet bool, waited time.Duration
 	}
 	t.noteHandover(quiet, waited)
 	return next
+}
+
+// earlyBudget is how long an early handover may wait for a pause, given the
+// old session's age once the replacement has opened.
+func earlyBudget(age time.Duration) time.Duration {
+	return max(min(ProactiveMaxWait, GeminiSessionLimit-ProactiveSwitchMargin-age), 0)
 }
 
 // handoverBudget is how long a warm handover may wait for a pause, given the

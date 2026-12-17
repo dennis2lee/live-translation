@@ -5,8 +5,8 @@
 // one of them opened with speech_config voice "Charon", came back with median
 // f0 of 228.6 Hz, 154.8 Hz and 233.0 Hz — fingerprint distances of 3.97 and
 // 8.35 at the two swaps, against a 3.0 threshold. There is no field that asks
-// the model for a voice and is honoured, and a session swap every nine
-// minutes is not optional, so a voice the user picks and keeps has to be
+// the model for a voice and is honoured, and a session swap — every nine
+// minutes then, hourly on Gemini 4 — is not optional, so a voice the user picks and keeps has to be
 // synthesized here.
 //
 // Speaking locally also takes the model's generated audio out of the output

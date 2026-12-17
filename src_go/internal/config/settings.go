@@ -184,9 +184,10 @@ type Settings struct {
 	// AdaptiveSessionPrep delays a reconnect's session swap until the music
 	// gate is holding audio back, so the swap lands where nobody is listening.
 	//
-	// The server ends a session about every nine minutes and says so 50 s in
-	// advance; the swap itself needs only a fraction of that, so the rest is
-	// time the server gave us to pick a moment. A swap made while a song is
+	// A session is warned before it ends — 50 s ahead by the 3.5 model's
+	// server, a minute ahead by LiveCap itself on Gemini 4 — and the swap
+	// itself needs only a fraction of that, so the rest is time to pick a
+	// moment. A swap made while a song is
 	// playing costs the listener nothing, because no audio is going out and
 	// none is coming back. If no such moment arrives before the reserve runs
 	// out, the swap happens anyway — this can only choose *when*, never

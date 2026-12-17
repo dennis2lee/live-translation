@@ -1139,3 +1139,261 @@ func TestForceSwapTurnsTheEarlyStartOff(t *testing.T) {
 		t.Errorf("%d sessions opened with ForceSwapAfter set, want 1", n)
 	}
 }
+
+// sessionLimit shortens Gemini's session limit and the times placed against
+// it for one test.
+func sessionLimit(t *testing.T, limit, selfWarn, margin, retry time.Duration) {
+	t.Helper()
+	l, w, m, r, n := GeminiSessionLimit, GeminiSelfWarning, ProactiveSwitchMargin, ProactiveRetry, ProactiveMinWait
+	GeminiSessionLimit, GeminiSelfWarning, ProactiveSwitchMargin, ProactiveRetry = limit, selfWarn, margin, retry
+	ProactiveMinWait = 50 * time.Millisecond
+	t.Cleanup(func() {
+		GeminiSessionLimit, GeminiSelfWarning, ProactiveSwitchMargin, ProactiveRetry, ProactiveMinWait = l, w, m, r, n
+	})
+}
+
+func (f *fakeSession) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
+// A failed early handover is tried again with no warning in between: Gemini
+// 4 is not known to warn at all, and until 1.19.0 a failure waited for one
+// (the red team's second finding).
+func TestAFailedEarlyHandoverIsTriedAgain(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	sessionLimit(t, time.Hour, time.Minute, 30*time.Second, 80*time.Millisecond)
+	third := newFakeSession(nil)
+	r := startWarm(t, false, third)
+	waitFor(t, "the early replacement", func() bool { return r.opener.attempts() == 2 })
+	_ = r.second.Close()
+	waitFor(t, "a second early replacement", func() bool { return r.opener.attempts() == 3 })
+	if r.active().sawGoAway() {
+		t.Fatal("setup: the old session was warned")
+	}
+	if r.reconnects() != 0 || r.active().live() != liveSession(r.first) {
+		t.Fatal("a failed early handover replaced the healthy session")
+	}
+	third.push(Message{Audio: voiced(), TargetText: " The meeting starts now."})
+	r.first.push(Message{TargetText: " The meeting starts now."})
+	waitFor(t, "the switch", func() bool { return r.reconnects() == 1 })
+	if r.active().live() != liveSession(third) {
+		t.Error("did not switch to the second early replacement")
+	}
+}
+
+// With warm handover off, a Gemini session the server never warns warns
+// itself GeminiSelfWarning before the limit and swaps down the warned path,
+// rather than being cut at the limit (the red team's third finding).
+func TestTheSessionWarnsItselfBeforeTheLimit(t *testing.T) {
+	sessionLimit(t, 400*time.Millisecond, 200*time.Millisecond, 30*time.Millisecond, time.Hour)
+	r := startWarmWith(t, func(o *Options) { o.WarmHandover = false })
+	opened := time.Now()
+	waitFor(t, "the swap before the limit", func() bool { return r.reconnects() == 1 })
+	if since := time.Since(opened); since < 150*time.Millisecond {
+		t.Errorf("swapped %v after opening, before the self-warning was due", since)
+	}
+	if r.active().live() != liveSession(r.second) {
+		t.Error("did not swap to the replacement")
+	}
+}
+
+// With warm handover on, the self-warning is a real warning: the
+// replacement is warmed and the switch waits for a pause inside the stated
+// grace, rather than swapping cold.
+func TestTheSelfWarningGetsAWarmHandover(t *testing.T) {
+	earlyAfter(t, time.Hour, 10*time.Second)
+	sessionLimit(t, 400*time.Millisecond, 300*time.Millisecond, 30*time.Millisecond, time.Hour)
+	r := startWarm(t, false)
+	waitFor(t, "the replacement at the self-warning", func() bool { return r.opener.attempts() == 2 })
+	if !r.active().sawGoAway() {
+		t.Fatal("the replacement opened without the session being warned")
+	}
+	r.switchNow(t)
+	if st := r.tr.Stats(); st.QuietHandovers != 1 {
+		t.Errorf("quiet handovers = %d, want 1: the self-warning swapped cold", st.QuietHandovers)
+	}
+}
+
+// The self-warning is timed from when the session really opened, which for a
+// warm replacement is well before it was switched to.
+func TestTheSelfWarningCountsFromTheRealOpen(t *testing.T) {
+	earlyAfter(t, time.Hour, 10*time.Second)
+	sessionLimit(t, 800*time.Millisecond, 300*time.Millisecond, 30*time.Millisecond, time.Hour)
+	third := newFakeSession(nil)
+	r := startWarm(t, false, third)
+	r.warn(10 * time.Second)
+	waitFor(t, "the warm replacement", func() bool { return r.opener.attempts() == 2 })
+	opened := time.Now()
+	time.Sleep(250 * time.Millisecond)
+	r.switchNow(t)
+	// Due 500 ms after the replacement opened; counted from the switch it
+	// would come at 750 ms.
+	waitFor(t, "the replacement's self-warning", func() bool { return r.opener.attempts() == 3 })
+	if since := time.Since(opened); since > 650*time.Millisecond {
+		t.Errorf("the self-warning came %v after the replacement opened, want about 500 ms", since)
+	}
+}
+
+// OpenAI warns itself in its own session; the supervisor adds nothing.
+func TestOpenAIIsNotWarnedBySupervisor(t *testing.T) {
+	sessionLimit(t, 200*time.Millisecond, 100*time.Millisecond, 30*time.Millisecond, time.Hour)
+	r := startWarmWith(t, func(o *Options) { o.Provider = ProviderOpenAI; o.WarmHandover = false })
+	time.Sleep(400 * time.Millisecond)
+	if n := r.opener.attempts(); n != 1 {
+		t.Errorf("%d sessions opened on OpenAI, want 1", n)
+	}
+}
+
+// A slow open comes out of the early wait: the switch still lands
+// ProactiveSwitchMargin before the limit, measured from the old session's
+// open, not from when the replacement finished opening (the red team's
+// fourth finding).
+func TestASlowEarlyOpenStillSwitchesBeforeTheLimit(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	sessionLimit(t, 800*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond, time.Hour)
+	r := startWarm(t, false)
+	r.openDelay.Store(int64(300 * time.Millisecond))
+	opened := time.Now()
+	stopFirst := keepTalking(r.first)
+	defer stopFirst()
+	waitFor(t, "the early replacement", func() bool { return r.opener.attempts() == 2 })
+	stopSecond := keepTalking(r.second)
+	defer stopSecond()
+	waitFor(t, "the switch", func() bool { return r.reconnects() == 1 })
+	// Due at 800 − 200 = 600 ms of age; ProactiveMaxWait after the open
+	// would be 10 s.
+	if since := time.Since(opened); since > 750*time.Millisecond {
+		t.Errorf("switched %v after the old session opened, past the 600 ms the margin allows", since)
+	}
+	if r.active().live() != liveSession(r.second) {
+		t.Error("did not switch to the early replacement")
+	}
+	if st := r.tr.Stats(); st.ForcedHandovers != 1 {
+		t.Errorf("forced handovers = %d, want 1", st.ForcedHandovers)
+	}
+}
+
+// An early replacement that finishes opening after the switch was due has
+// heard nothing; it is dropped, and the self-warning's swap follows.
+func TestAnEarlyOpenPastTheMarginIsDropped(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	sessionLimit(t, 500*time.Millisecond, 150*time.Millisecond, 200*time.Millisecond, time.Hour)
+	third := newFakeSession(nil)
+	r := startWarm(t, false, third)
+	r.openDelay.Store(int64(300 * time.Millisecond))
+	waitFor(t, "the early replacement", func() bool { return r.opener.attempts() == 2 })
+	waitFor(t, "the early replacement dropped", r.second.isClosed)
+	waitFor(t, "the swap after the self-warning", func() bool { return r.reconnects() == 1 })
+	if r.active().live() == liveSession(r.second) {
+		t.Error("switched to the dropped replacement")
+	}
+	if r.active().live() != liveSession(third) {
+		t.Error("did not swap to the session opened at the self-warning")
+	}
+	// With warm handover on, the self-warning's swap is a last warm try,
+	// forced when no pause comes in what is left.
+	if st := r.tr.Stats(); st.ForcedHandovers != 1 {
+		t.Errorf("forced handovers = %d, want 1: the last warm try after the self-warning", st.ForcedHandovers)
+	}
+}
+
+// An early replacement left with only a few moments before the switch is due
+// is dropped too: forcing it in would cut the old session off and play the
+// replacement's warm-up as silence (the red team's second round).
+func TestAnEarlyOpenWithLittleLeftIsDropped(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	// Due at 800 − 200 = 600 ms; the open ends at about 450 ms, leaving
+	// 150 ms, under the 300 ms minimum. The self-warning is at 700 ms.
+	sessionLimit(t, 800*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond, time.Hour)
+	ProactiveMinWait = 300 * time.Millisecond
+	r := startWarm(t, false)
+	r.openDelay.Store(int64(400 * time.Millisecond))
+	stopFirst := keepTalking(r.first)
+	defer stopFirst()
+	waitFor(t, "the early replacement", func() bool { return r.opener.attempts() == 2 })
+	waitFor(t, "the early replacement dropped", r.second.isClosed)
+	time.Sleep(100 * time.Millisecond)
+	if r.reconnects() != 0 || r.active().live() != liveSession(r.first) {
+		t.Error("switched to a replacement that had heard nothing")
+	}
+}
+
+// A self-warning read late — the timer fired while an early handover held the
+// loop — states what is really left, not a whole GeminiSelfWarning, or the
+// switch it leads to lands past the limit (the red team's second round).
+func TestALateSelfWarningStatesWhatIsLeft(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	// Self-warning due at 500 ms. The early wait holds the loop until the
+	// replacement dies at about 750 ms; 250 ms are left, not 500.
+	sessionLimit(t, time.Second, 500*time.Millisecond, 30*time.Millisecond, time.Hour)
+	third := newFakeSession(nil)
+	r := startWarm(t, false, third)
+	opened := time.Now()
+	stopFirst := keepTalking(r.first)
+	defer stopFirst()
+	stopThird := keepTalking(third)
+	defer stopThird()
+	waitFor(t, "the early replacement", func() bool { return r.opener.attempts() == 2 })
+	time.Sleep(time.Until(opened.Add(750 * time.Millisecond)))
+	_ = r.second.Close()
+	waitFor(t, "the swap", func() bool { return r.reconnects() == 1 })
+	// About 980 ms when the grace is told truly; 1230 ms when a full
+	// self-warning is stated.
+	if since := time.Since(opened); since > 1100*time.Millisecond {
+		t.Errorf("switched %v after the session opened, past its 1 s limit", since)
+	}
+}
+
+// The early handover is placed against Gemini 4's 60-minute session. Pinned
+// with literals: a test built from the constants only checks them against
+// themselves.
+func TestTheEarlyHandoverFitsTheSession(t *testing.T) {
+	if Model != "gemini-4-live-translate" {
+		t.Fatalf("model %q: these numbers were set for gemini-4-live-translate", Model)
+	}
+	if GeminiSessionLimit != 60*time.Minute {
+		t.Errorf("session limit %v, want 60m", GeminiSessionLimit)
+	}
+	if ProactiveHandoverAfter != 55*time.Minute {
+		t.Errorf("the handover starts at %v, want 55m — five minutes before the end", ProactiveHandoverAfter)
+	}
+	if GeminiSelfWarning != time.Minute || ProactiveSwitchMargin != 30*time.Second || ProactiveRetry != 30*time.Second {
+		t.Errorf("self-warning %v, margin %v, retry %v; want 1m, 30s, 30s",
+			GeminiSelfWarning, ProactiveSwitchMargin, ProactiveRetry)
+	}
+	// Opened on time, the wait has its full cap; opened 25 s late, it loses
+	// those 25 s, so the switch is still made at 59m30s.
+	if got := earlyBudget(55 * time.Minute); got != 4*time.Minute+30*time.Second {
+		t.Errorf("budget opened on time %v, want 4m30s", got)
+	}
+	if got := earlyBudget(55*time.Minute + 25*time.Second); got != 4*time.Minute+5*time.Second {
+		t.Errorf("budget opened 25 s late %v, want 4m5s", got)
+	}
+	if got := earlyBudget(59*time.Minute + 40*time.Second); got != 0 {
+		t.Errorf("budget past the margin %v, want 0", got)
+	}
+}
+
+// A server warning with little grace, arriving while the early replacement
+// opens, keeps that replacement: dropping it only opened another, colder one
+// (the red team's third round).
+func TestAWarnedEarlyReplacementIsKeptHoweverShortTheGrace(t *testing.T) {
+	earlyAfter(t, 50*time.Millisecond, 10*time.Second)
+	sessionLimit(t, time.Hour, time.Minute, 30*time.Second, time.Hour)
+	ProactiveMinWait = 500 * time.Millisecond
+	r := startWarm(t, false)
+	r.openDelay.Store(int64(200 * time.Millisecond))
+	stopFirst := keepTalking(r.first)
+	defer stopFirst()
+	time.Sleep(100 * time.Millisecond) // the early open is under way
+	r.warn(400 * time.Millisecond)
+	waitFor(t, "the switch", func() bool { return r.reconnects() == 1 })
+	// The replacement's own early timer may open a further session right
+	// after the switch, so the open count proves nothing here; who was
+	// switched to does.
+	if r.active().live() != liveSession(r.second) {
+		t.Error("did not switch to the replacement already opened")
+	}
+}

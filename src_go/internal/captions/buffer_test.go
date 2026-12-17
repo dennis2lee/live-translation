@@ -648,8 +648,8 @@ func TestHideDraftWhenEmptyKeepsAResumedLineOnScreen(t *testing.T) {
 
 // A reconnect resumes a line only if it was cut off mid-sentence.
 //
-// The server ends a session every nine minutes, so this runs seven times in an
-// hour. Resuming a line that had already reached a full stop glued two
+// Every reconnect runs this: once an hour on Gemini 4, seven times an hour on
+// the 3.5 model before it. Resuming a line that had already reached a full stop glued two
 // unrelated sentences into one — most visible in complete-phrases mode, where
 // every settled line ends with punctuation by definition.
 func TestReconnectDoesNotJoinTwoFinishedSentences(t *testing.T) {

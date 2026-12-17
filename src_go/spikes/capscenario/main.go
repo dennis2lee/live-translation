@@ -279,8 +279,8 @@ func trunc(s string) string {
 
 // 6. What a reconnect does to the display in complete-phrases mode.
 //
-// go_away arrives every nine minutes, so this happens seven times in a
-// sermon. NoteReconnect asks the buffer to treat the next fragment as a
+// On the 3.5 model go_away arrived every nine minutes, so this happened
+// seven times in a sermon; on Gemini 4, about once an hour. NoteReconnect asks the buffer to treat the next fragment as a
 // continuation of the last settled line, which means pulling that line back
 // off the screen into pending — and complete-phrases mode withholds pending.
 func scenario6() {

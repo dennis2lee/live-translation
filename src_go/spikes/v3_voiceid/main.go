@@ -7,7 +7,7 @@
 //     on the other side of the silence.
 //
 // If (2) always accompanies (1), the shared cause is almost certainly the
-// reconnect: the server sends go_away about every nine minutes, the application
+// reconnect: the server sent go_away about every nine minutes (3.5 model), the application
 // swaps in a new session, and a new session is free to pick a new voice. The
 // 1.2.0 study could not have seen this — it measured one short session at a
 // time, so "the voice changed between runs" and "the voice changes within a
@@ -60,11 +60,13 @@ import (
 
 	"google.golang.org/genai"
 
+	"github.com/dennis2lee/live-translation/src_go/internal/translator"
+
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 )
 
 const (
-	model     = "gemini-3.5-live-translate-preview"
+	model     = translator.Model
 	chunkMS   = 100
 	sendRate  = 16000
 	chunkSize = sendRate * 2 * chunkMS / 1000

@@ -2294,3 +2294,62 @@ conjuncts — in the built-in font through system fallback; Spanish accents and
 `DisplayHistoryFactor` for Gujarati's shorter fragments; a real Gujarati or
 Spanish speaker rather than synthetic speech; OpenAI's voice for either
 language across a reconnect; Windows.
+
+## Gemini 4 and the hour-long session (2026-12-17)
+
+Google released `gemini-4-live-translate` and states its sessions last 60
+minutes. The model list (`client.Models.All`) carries it as "Gemini 4 Live
+Translate", `bidiGenerateContent`, input limit 16 384 — the same limit as
+`gemini-3.5-live-translate-preview`, which is still listed. SDK unchanged at
+v1.71.0 (v1.84.0 is current).
+
+### Smoke (l1_live, 25 s of the Korean fixture, `-model gemini-4-live-translate`)
+
+Connected in 301 ms with the application's unchanged config (translation
+config, both transcriptions, sliding-window compression, resumption). First
+caption fragment at 2.5 s; 22 fragments; 116 audio blobs, 1 392 000 bytes —
+48 000 bytes a second, i.e. 24 kHz PCM16 as before; 24 resumption updates;
+no `turn_complete`. PASS.
+
+### Endurance (g3_endurance, 64 minutes, warm handover on)
+
+The 90-second Korean fixture looped at real time against the round-zero code
+(early handover at 55 minutes, cap 4 m 30 s; the self-warning was added
+after this run started).
+
+| | |
+|---|---|
+| `go_away` | **none in 64 minutes** — the 3.5 model sent one every nine |
+| early handover | started at session age 55 m 00 s; replacement (resumed) open in 0.32 s |
+| switch | "in a pause" after 12.5 s, at 55 m 13 s; gap 0 ms |
+| resumed session | ran 9 more minutes, to the end of the run — 64 m 10 s from the first open, past the hour. The limit is per connection, not cumulative across a resumption handle (at least to 64 minutes; a second hour was not run) |
+| fragments | 3 649 (first at 2.54 s), ~57 a minute throughout |
+| transcript | 878 lines; the seam reads "...marketing costs were 20% lower than planned." / "Therefore, the operating profit margin ultimately improved." — nothing lost, nothing repeated |
+| max send backlog | 200 ms |
+| translated audio | `speech_gaps=8`, longest 14 590 ms — stretches over 1.5 s with no translated audio. Captions kept arriving at the usual rate through the run, and the gaps are not one per fixture loop (42 loops). **Cause not investigated.** On the 3.5 model an uninterrupted session had no gap over 0.38 s (v3_voiceid) |
+
+Two load spikes overlapped the run (a red-team stress test, ~01:37–01:44,
+minutes 14–21; a test stress, ~01:47–01:48): the backlog stayed at 200 ms
+through both, but timing figures from those minutes are suspect.
+
+### Re-measured: the voice over nine minutes (v3_voiceid -timeline)
+
+No other load on the machine; the fixture looped six times into a 9.1-minute
+WAV; one session, no reconnect. 2 210 audio arrivals, 552.5 s of audio over
+551.9 s of wall clock (the 3.5 model's 1% surplus is about 0.1% here). The
+longest gap between arrivals was **0.34 s**, and the spike's player model
+counted **0.00 s** of audible silence. f0 160–212 Hz across 10 s windows.
+The endurance run's gaps did **not** reproduce. At its rate (8 in 64
+minutes) about one was expected in nine, so this does not rule them out; it
+does say they are not the steady behaviour of the model's audio. Since
+1.19.0 a mid-session gap of 5 s or more is logged at info, so the next one
+can be placed.
+
+### Not measured
+
+What the server does at 60 minutes if nobody switches (LiveCap now always
+switches before it); whether it warns at all; a second hour on a resumed
+session; Gemini 4's price; its warm-up, fragment clock, freeze artifact and
+voice behaviour across reconnects — every Gemini number elsewhere in this
+file is the 3.5 model's; the cause of the endurance run's speech gaps;
+Windows.

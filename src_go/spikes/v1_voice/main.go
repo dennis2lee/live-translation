@@ -42,12 +42,14 @@ import (
 	"github.com/zalando/go-keyring"
 	"google.golang.org/genai"
 
+	"github.com/dennis2lee/live-translation/src_go/internal/translator"
+
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/credentials"
 )
 
 const (
-	model     = "gemini-3.5-live-translate-preview"
+	model     = translator.Model
 	chunkMS   = 100
 	sendRate  = 16000
 	chunkSize = sendRate * 2 * chunkMS / 1000

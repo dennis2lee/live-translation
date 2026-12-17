@@ -1,16 +1,18 @@
-// Spike G3 — the 30-minute endurance run, headless.
+// Spike G3 — the endurance run, headless.
 //
-// The parity gate asks for three things that only a long session shows: at
-// least three seamless reconnects, no sentence lost across one, and a backlog
+// The parity gate asks for three things that only a long session shows:
+// seamless reconnects (three in 30 minutes on the 3.5 model; one per
+// GeminiSessionLimit on Gemini 4, so a run must pass the hour to see one), no sentence lost across one, and a backlog
 // that stays near zero. A microphone is not needed to prove any of them, so
 // this feeds the fixture straight into the ring buffer at real time and runs
 // the *real* translator, caption buffer and transcript writer above it — the
 // same objects the window drives, minus the painting.
 //
-//	go run ./spikes/g3_endurance                 # the full 30 minutes
+//	go run ./spikes/g3_endurance                 # 64 minutes: one Gemini 4 swap
 //	go run ./spikes/g3_endurance -minutes 2      # a shorter smoke run
 //
-// This costs money: about $0.037 a minute, so a full run is roughly $1.10.
+// This costs money: about $0.037 a minute on the 3.5 model, so a full run is
+// roughly $2.40; Gemini 4's price has not been measured.
 //
 // "No sentence lost" is not judged by eye and not judged on the English. The
 // Python build scored it by collecting the *Korean input transcription* and
@@ -188,9 +190,12 @@ func readWAV(path string) ([]byte, error) {
 
 func main() {
 	fixture := flag.String("fixture", "../spikes/fixtures/ko_30min.wav", "16 kHz mono WAV to stream")
-	minutes := flag.Float64("minutes", 30, "how long to run")
+	minutes := flag.Float64("minutes", 64, "how long to run")
 	target := flag.String("target", "en", "target language code")
 	out := flag.String("out", "", "transcript directory (default: a temporary one)")
+	// On by default because the application ships with it on, and the early
+	// handover (ProactiveHandoverAfter) only runs with it.
+	warm := flag.Bool("warm", true, "warm session handover, as the application defaults")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -233,9 +238,10 @@ func main() {
 
 	var tr *translator.Translator
 	tr, err = translator.New(translator.Options{
-		Ring:    ring,
-		APIKey:  apiKey,
-		Session: translator.SessionConfig{TargetLanguageCode: *target},
+		Ring:         ring,
+		APIKey:       apiKey,
+		Session:      translator.SessionConfig{TargetLanguageCode: *target},
+		WarmHandover: *warm,
 		Callbacks: translator.Callbacks{
 			OnSource:       h.onSource,
 			OnTarget:       h.onTarget,
@@ -253,7 +259,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("endurance run: %.0f minutes, target %s\n", *minutes, *target)
+	fmt.Printf("endurance run: %.0f minutes, target %s, model %s, warm handover %v\n", *minutes, *target, translator.Model, *warm)
 	fmt.Printf("  fixture   %s (%.1f min%s)\n", *fixture,
 		float64(len(pcm))/(audio.TargetRate*audio.BytesPerSample)/60,
 		map[bool]string{true: ", looped"}[looped])
@@ -351,10 +357,12 @@ feed:
 		fmt.Printf("  FAIL: %s\n", why)
 	}
 
-	// The gate's bar, from the Python build's measured run.
-	if elapsed >= 25*time.Minute && stats.Reconnects < 3 {
-		fail(fmt.Sprintf("%d reconnects in %s — the gate asks for at least 3 over 30 minutes",
-			stats.Reconnects, elapsed.Round(time.Minute)))
+	// One swap per session limit: the early handover starts at 55 minutes
+	// and the self-warning forces one by 59. (The 3.5 model's bar was three
+	// in 30 minutes, from the Python build's measured run.)
+	if want := int(elapsed / translator.GeminiSessionLimit); stats.Reconnects < want {
+		fail(fmt.Sprintf("%d reconnects in %s — want at least %d, one per %s session",
+			stats.Reconnects, elapsed.Round(time.Minute), want, translator.GeminiSessionLimit))
 	}
 	for _, gap := range stats.GapsMS {
 		if gap > 1000 {

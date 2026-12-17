@@ -7,7 +7,7 @@ during the port. The name goes back to LiveCap at the cutover.
 
 Real-time speech translation captions. Korean → English by default, English →
 Korean on demand. The engine is the Google Gemini Live API,
-`gemini-3.5-live-translate-preview`.
+`gemini-4-live-translate` (`gemini-3.5-live-translate-preview` until 1.19.0).
 
 This is the Go port of the Python application in `../src`. The plan it follows,
 and the reasoning behind every stack choice, is in [PLAN.md](PLAN.md); what was

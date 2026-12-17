@@ -1,7 +1,8 @@
 // Package translator is the Gemini Live API integration.
 //
-// An audio session lasts about 15 minutes and the WebSocket about 10, so
-// surviving 30 minutes needs all three of:
+// A session ends on the server's schedule — about every nine minutes on
+// gemini-3.5-live-translate-preview, 60 minutes on gemini-4-live-translate as
+// Google states it — so running longer than one session needs all three of:
 //
 //  1. ContextWindowCompression with a SlidingWindow — extend the session itself
 //  2. SessionResumption — keep and reuse the newest handle
@@ -45,7 +46,7 @@ var (
 	// MinSessionSeconds: a session that dies sooner than this counts as a
 	// failure even though the connection itself succeeded. Without it, a server
 	// that accepts and then drops every connection would be reconnected to in a
-	// tight loop. Real sessions last about nine minutes.
+	// tight loop. Real sessions last up to GeminiSessionLimit.
 	MinSessionSeconds = 5 * time.Second
 
 	// OpenTimeout bounds how long a connect may hang.
@@ -329,7 +330,7 @@ type Options struct {
 
 	// ForceSwapAfter, when set, has every session warned as if by the server
 	// this long after it opens, with 50 s of grace — the measured go_away.
-	// For measuring handovers without waiting nine minutes; the application
+	// For measuring handovers without waiting for the server; the application
 	// never sets it.
 	ForceSwapAfter time.Duration
 
@@ -353,6 +354,9 @@ type Translator struct {
 	// session instead of waiting for go_away. Gemini only; see
 	// ProactiveHandoverAfter.
 	proactive bool
+	// selfWarn has a Gemini session warn itself GeminiSelfWarning before
+	// GeminiSessionLimit if the server has not. See GeminiSelfWarning.
+	selfWarn  bool
 	forceSwap time.Duration
 	cb        Callbacks
 	open      sessionOpener
@@ -579,6 +583,9 @@ func New(opts Options) (*Translator, error) {
 		// Not with ForceSwapAfter: that knob measures handovers on demand,
 		// and an early wait would hold its forced warning back.
 		proactive: opts.WarmHandover && opts.Provider != ProviderOpenAI && opts.ForceSwapAfter == 0,
+		// Warm or not: the backstop is what keeps a session with warm
+		// handover off from simply being cut at the limit.
+		selfWarn:  opts.Provider != ProviderOpenAI && opts.ForceSwapAfter == 0,
 		forceSwap: opts.ForceSwapAfter,
 		cb:        opts.Callbacks,
 		open:      open,
@@ -846,6 +853,16 @@ func (t *Translator) supervise(ctx context.Context) {
 			earlyTimer = time.NewTimer(ProactiveHandoverAfter - holder.age())
 			early = earlyTimer.C
 		}
+		// And on Gemini, warm or not, warn ourselves shortly before the
+		// limit if the server has not, so the swap goes down the warned
+		// path — retirement, adaptive prep, the warm handover's last try —
+		// instead of the session simply being cut.
+		var limit <-chan time.Time
+		var limitTimer *time.Timer
+		if t.selfWarn {
+			limitTimer = time.NewTimer(GeminiSessionLimit - GeminiSelfWarning - holder.age())
+			limit = limitTimer.C
+		}
 	waiting:
 		for {
 			select {
@@ -863,10 +880,27 @@ func (t *Translator) supervise(ctx context.Context) {
 					break waiting
 				}
 				// The replacement would not open or died warming. This
-				// session is still healthy, so keep it, and try again when
-				// the server warns.
-				slog.Info("the early handover did not happen — waiting for the server's warning")
+				// session is still healthy, so keep it and try again in a
+				// while. A warning, the server's or our own, that comes
+				// first ends the wait instead.
+				slog.Info("the early handover did not happen — trying again", "in", ProactiveRetry)
+				earlyTimer.Reset(ProactiveRetry)
+				early = earlyTimer.C
 				continue
+			case <-limit:
+				limit = nil
+				if holder.isClosed() || holder.sawGoAway() {
+					break waiting
+				}
+				// What is really left, not GeminiSelfWarning: the timer may
+				// have fired while an early handover held the loop, and
+				// stating a minute at 59:25 sent the switch past the limit
+				// (the red team's second round). Nothing left reads as no
+				// grace stated, which swaps cold at once.
+				left := max(GeminiSessionLimit-holder.age(), 0)
+				slog.Info("nearing the session limit with no warning — warning ourselves",
+					"session_age", holder.age().Round(time.Second), "time_left", left.Round(time.Second))
+				holder.markGoAway(left)
 			case <-holder.closed:
 			case <-ctx.Done():
 			}
@@ -877,6 +911,9 @@ func (t *Translator) supervise(ctx context.Context) {
 		}
 		if earlyTimer != nil {
 			earlyTimer.Stop()
+		}
+		if limitTimer != nil {
+			limitTimer.Stop()
 		}
 		if ctx.Err() != nil {
 			return
@@ -930,7 +967,11 @@ func (t *Translator) openSession(ctx context.Context, warming bool) *sessionHold
 	handle := t.handle
 	t.mu.Unlock()
 
-	go t.sessionMain(ctx, holder, handle)
+	// Read once and handed down: sessionMain is not joined when the run
+	// stops, so it must not read the variable after this returns — a test
+	// restoring it raced the read (the red team's second round).
+	timeout := OpenTimeout
+	go t.sessionMain(ctx, holder, handle, timeout)
 
 	select {
 	case <-holder.ready:
@@ -942,8 +983,8 @@ func (t *Translator) openSession(ctx context.Context, warming bool) *sessionHold
 	case <-ctx.Done():
 		t.discard(holder)
 		return nil
-	case <-time.After(OpenTimeout):
-		slog.Warn("session open timed out", "timeout", OpenTimeout)
+	case <-time.After(timeout):
+		slog.Warn("session open timed out", "timeout", timeout)
 	}
 
 	// Nothing owns this holder now. Mark it, so a session that opens a moment
@@ -961,10 +1002,10 @@ func (t *Translator) openSession(ctx context.Context, warming bool) *sessionHold
 }
 
 // sessionMain runs one session's receive loop, closing `closed` when it ends.
-func (t *Translator) sessionMain(ctx context.Context, holder *sessionHolder, handle string) {
+func (t *Translator) sessionMain(ctx context.Context, holder *sessionHolder, handle string, timeout time.Duration) {
 	defer holder.markClosed()
 
-	openCtx, cancel := context.WithTimeout(ctx, OpenTimeout)
+	openCtx, cancel := context.WithTimeout(ctx, timeout)
 	session, err := t.open(openCtx, handle)
 	cancel()
 	if err != nil {
@@ -1092,6 +1133,9 @@ func (t *Translator) sessionMain(ctx context.Context, holder *sessionHolder, han
 	}
 }
 
+// longSpeechGapSeconds is the mid-session gap worth an info line.
+const longSpeechGapSeconds = 5.0
+
 // noteSpeech records the arrival of translated audio and the silence before it.
 //
 // Called only when a message actually carried audio: the stream also delivers
@@ -1126,12 +1170,18 @@ func (t *Translator) noteSpeech() {
 	}
 	t.mu.Unlock()
 
-	// A gap around a swap is a finding; a gap in the middle of a session is
-	// usually just nobody talking, so it goes to debug and stays out of the way.
-	if acrossSwap {
+	// A gap around a swap is a finding; a short gap in the middle of a
+	// session is usually just nobody talking, so it goes to debug. A long one
+	// is logged: Gemini 4 left up to 14.6 s with no audio while its captions
+	// kept coming (spikes/RESULTS.md), and without the time of each a run
+	// cannot be matched against what was being said.
+	switch {
+	case acrossSwap:
 		slog.Info("the translation went silent across a reconnect",
 			"seconds", gap, "reconnects", t.audioReconnects)
-	} else {
+	case gap >= longSpeechGapSeconds:
+		slog.Info("no translated speech for a long while", "seconds", gap)
+	default:
 		slog.Debug("no translated speech for a while", "seconds", gap)
 	}
 }
@@ -1415,9 +1465,9 @@ func rms(pcm []byte) float64 {
 
 // waitForSwapWindow holds a reconnect back until the swap would be inaudible.
 //
-// The server ends a session about every nine minutes and warns 50 s ahead. The
-// swap itself needs a fraction of that, so the remainder is time the server
-// gave us to choose a moment — and until now it was thrown away: the
+// A session is warned before it ends — by the server, 50 s ahead on the 3.5
+// model, or by itself on Gemini 4 (GeminiSelfWarning). The swap itself needs
+// a fraction of that, so the remainder is time to choose a moment — and until now it was thrown away: the
 // replacement opened within 300 ms of the warning, every time, whatever was
 // being said.
 //

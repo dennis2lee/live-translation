@@ -2,7 +2,7 @@
 //
 // Drives the application's translator with the Korean fixture, looped at
 // real-time pace, and forces a session swap every -swap seconds instead of
-// waiting nine minutes for the server's. Everything the listener would get is
+// waiting for the server's. Everything the listener would get is
 // recorded with its arrival time: the translated audio as one WAV in play
 // order, the captions, and where each swap landed. Printed per swap: the
 // longest stretch with no voiced audio around it, and the captions either

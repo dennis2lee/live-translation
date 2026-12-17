@@ -249,8 +249,9 @@ Folder**. Turn it off under **Translate → Save Transcript**.
 
 ### Long sessions
 
-Gemini replaces a session about every nine minutes, and LiveCap renews an
-OpenAI session itself every 50. Either way LiveCap prepares the new session
+Google states that a Gemini 4 session lasts 60 minutes. LiveCap starts
+preparing the next one at 55 and switches before the hour is up, and it
+renews an OpenAI session itself every 50. Either way LiveCap prepares the new session
 in advance and switches over in a pause, so you should not notice.
 This is **Preferences → Behaviour → Warm session handover**, on by default.
 

@@ -758,8 +758,8 @@ func (b *Buffer) Flush() bool {
 // NoteReconnect tells the buffer a reconnect happened, so the next fragment
 // may continue the line the old session was part-way through.
 //
-// "May", not "does": see looksFinished. The server ends a session every nine
-// minutes, so this runs seven times in an hour-long talk, and resuming a
+// "May", not "does": see looksFinished. Every reconnect runs this — once an
+// hour on Gemini 4, every nine minutes on the 3.5 model before it — and resuming a
 // sentence that was already complete glued two unrelated sentences into one
 // line every time.
 func (b *Buffer) NoteReconnect() {

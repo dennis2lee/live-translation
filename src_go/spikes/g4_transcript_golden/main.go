@@ -24,7 +24,9 @@ func main() {
 	w := transcript.New(transcript.Options{
 		Dir:            os.Args[1],
 		TargetLanguage: "en",
-		Model:          "gemini-3.5-live-translate-preview",
+		// Golden data matched byte for byte against the Python build, which
+		// only ever knew this model; not translator.Model on purpose.
+		Model: "gemini-3.5-live-translate-preview",
 	})
 	started := time.Date(2026, 7, 24, 14, 30, 52, 0, time.Local)
 	if w.Open(started) == "" {

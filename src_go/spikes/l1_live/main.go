@@ -25,10 +25,10 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/credentials"
+	"github.com/dennis2lee/live-translation/src_go/internal/translator"
 )
 
 const (
-	model     = "gemini-3.5-live-translate-preview"
 	chunkMS   = 100
 	sendRate  = 16000
 	chunkSize = sendRate * 2 * chunkMS / 1000 // 3200 bytes
@@ -36,6 +36,9 @@ const (
 	keyringService = "LiveCap"
 	keyringUser    = "gemini-api-key"
 )
+
+// model is the Live model every probe connects to; -model sets it.
+var model string
 
 var apiKeyVars = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
@@ -107,6 +110,9 @@ func main() {
 	// reads exactly like an SDK fault — this default sent every SDK bump
 	// looking for a regression that was not there. See CLAUDE.md.
 	target := flag.String("target", "en", "target language code, bare (en, ko)")
+	// The application's own model by default, so this smoke test checks what
+	// ships; name another to compare before switching.
+	flag.StringVar(&model, "model", translator.Model, "Live model to connect to")
 	bisect := flag.Bool("bisect", false, "find which config field the server rejects")
 	flag.Parse()
 

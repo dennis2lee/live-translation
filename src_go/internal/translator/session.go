@@ -16,8 +16,10 @@ import (
 // --- Preview model contract. Change these here and nowhere else. -----------
 
 const (
-	// Model is the only model this application talks to.
-	Model = "gemini-3.5-live-translate-preview"
+	// Model is the only Gemini model this application talks to. Since
+	// 1.19.0 it is Gemini 4, whose sessions Google states last 60 minutes;
+	// gemini-3.5-live-translate-preview ended them about every nine.
+	Model = "gemini-4-live-translate"
 	// AudioMIME describes the chunks sent upstream.
 	AudioMIME = "audio/pcm;rate=16000"
 )

@@ -1154,7 +1154,7 @@ func (p *prefsDialog) behaviourTab() fyne.CanvasObject {
 	p.warmHandover = widget.NewCheck("Warm session handover", nil)
 	p.warmHandover.SetChecked(p.working.WarmHandover)
 	prepHint := widget.NewLabel(
-		"Hide the nine-minute session change: in a pause, with the new " +
+		"Hide the hourly session change: in a pause, with the new " +
 			"session already running, or while the music filter is closed.")
 	prepHint.Wrapping = fyne.TextWrapWord
 

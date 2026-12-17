@@ -110,7 +110,7 @@ an unsigned app, microphone permission, and what to do if something is off:
 | | |
 |---|---|
 | ⚡ **Fast** | First caption in about 3 s with Gemini; OpenAI's first translated speech arrives in under a second. |
-| 🔁 **Seamless reconnects** | Gemini ends a session about every nine minutes (LiveCap renews an OpenAI session itself, every 50). The replacement is opened early, fed the same audio unheard, and switched in a pause after the same sentence in both. Measured on Gemini: the silence at a reconnect fell from 2.4–3.6 s to 0.5–1.2 s — an ordinary pause between sentences. |
+| 🔁 **Seamless reconnects** | Gemini 4 ends a session after 60 minutes, as Google states it, and LiveCap starts preparing the next one at 55 (it renews an OpenAI session itself, every 50). The replacement is opened early, fed the same audio unheard, and switched in a pause after the same sentence in both. Measured on Gemini 3.5, which ended a session every nine minutes: the silence at a reconnect fell from 2.4–3.6 s to 0.5–1.2 s — an ordinary pause between sentences. |
 | 🎚️ **Cleaner speech** | Removes a buzzing artifact the cloud model produces at the start of a session — found and measured with signal processing on recorded model audio. |
 | 🎵 **Music filter** | A pure-Go port of Google's YAMNet audio classifier, running on the device. No audio leaves the machine for it. |
 | 🔤 **Readable captions** | Fixed box, bottom-aligned text, and words drawn as they arrive, where they will stay — nothing is written twice, the rows already on screen keep their line breaks however long the talk runs and slide up rather than jump when a new row is needed, and the caption is on screen just before the translated voice says it (measured: about 0.7 s ahead on Gemini, 0.9 s on OpenAI). An optional "complete phrases only" mode shows each sentence at once instead, when it has ended. Clear-on-silence, and every colour, size and font adjustable — any installed font, collections included. |
@@ -122,11 +122,13 @@ an unsigned app, microphone permission, and what to do if something is off:
 
 | | <img src="https://img.shields.io/badge/-Gemini-4285F4?style=flat-square&logo=googlegemini&logoColor=white" alt="Gemini"> | <img src="https://img.shields.io/badge/-OpenAI-412991?style=flat-square&logo=openai&logoColor=white" alt="OpenAI"> |
 |---|---|---|
-| Model | `gemini-3.5-live-translate-preview` | `gpt-realtime-translate` |
+| Model | `gemini-4-live-translate` (since 1.19.0) | `gpt-realtime-translate` |
 | First translated speech | 3.3–5.2 s | ~0.5 s |
 | Spoken voice | picked by the model, changes at each reconnect | follows the speaker's voice (whether it holds across reconnects is not yet measured) |
 | Name / jargon hints, kept as word presets | ✅ | — |
 | Cost | ~$0.037 per minute (measured: $1.11 for 30 min) | $0.034 per minute (OpenAI's list price) |
+
+The Gemini figures were measured on `gemini-3.5-live-translate-preview`, the model before 1.19.0, and have not been re-measured on Gemini 4.
 
 You pay the provider directly; LiveCap has no account and no server of its
 own. Set a budget alert with whichever you use.
