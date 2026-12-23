@@ -4,8 +4,10 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/classify"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
@@ -158,6 +160,80 @@ func TestStopTranslationRetiresTheGate(t *testing.T) {
 
 	if w.musicGate != nil {
 		t.Error("StopTranslation left the gate running")
+	}
+}
+
+// A restart that finds no API key leaves the session running, so it must leave
+// that session's gate running with it. The gate used to be retired before the
+// key was looked for: the translator that carried on still held its Filter,
+// and a gate with no worker never changes its mind — one retired during a song
+// withheld every chunk from then on, with the ♪ gone and the sliders reaching
+// nothing.
+func TestARestartWithNoKeyKeepsTheRunningGate(t *testing.T) {
+	w := gatedWindow(t)
+	w.musicFilter()
+	gate := w.musicGate
+	fakeSession(t, w)
+	w.view.SetMusicGated(true)
+	built := false
+	w.buildTranslator = func(*audio.Ring, string) (*translator.Translator, error) {
+		built = true
+		return nil, errors.New("no network in tests")
+	}
+
+	w.restartTranslator()
+
+	if built {
+		t.Fatal("a translator was built with no key stored — this is not the path under test")
+	}
+	if !strings.Contains(w.notice, "API key required") {
+		t.Fatalf("notice = %q, want the missing-key notice", w.notice)
+	}
+	if w.musicGate != gate {
+		t.Error("the gate of the session that is still running was retired")
+	}
+	if !w.view.MusicGated() {
+		t.Error("the ♪ was cleared while the running session's gate is still closed")
+	}
+}
+
+// A restart that does go ahead retires the old gate before the next is built.
+// musicFilter writes the new gate over the same field, so an old one still
+// there at that point is never closed and its worker runs for ever.
+func TestARestartRetiresTheOldGateBeforeBuildingTheNext(t *testing.T) {
+	w := gatedWindow(t)
+	if err := config.SaveKey(config.ProviderGemini, "AIza-gemini", false); err != nil {
+		t.Fatal(err)
+	}
+	w.musicFilter()
+	atBuild := w.musicGate
+	fakeSession(t, w)
+	built := false
+	w.buildTranslator = func(*audio.Ring, string) (*translator.Translator, error) {
+		built = true
+		atBuild = w.musicGate
+		return nil, errors.New("no network in tests")
+	}
+
+	w.restartTranslator()
+
+	if !built {
+		t.Fatal("no translator was built with a key stored — this is not the path under test")
+	}
+	if atBuild != nil {
+		t.Error("the old session's gate was still in place when the next translator was built")
+	}
+}
+
+// With nothing running there is no session to keep a gate for.
+func TestARestartWithNothingRunningRetiresTheGate(t *testing.T) {
+	w := gatedWindow(t)
+	w.musicFilter()
+
+	w.restartTranslator()
+
+	if w.musicGate != nil {
+		t.Error("a gate was left with no capture and no session behind it")
 	}
 }
 

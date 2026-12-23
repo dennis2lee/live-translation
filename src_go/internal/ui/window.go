@@ -687,11 +687,9 @@ func (w *Window) applySpeechChanges(old config.Settings) {
 // restartTranslator reopens only the translator session, keeping audio and the
 // transcript.
 func (w *Window) restartTranslator() {
-	// The old gate's Filter is captured in the old translator's options; a
-	// fresh translator needs a fresh gate or the toggle-off case would keep
-	// filtering for ever.
-	w.stopMusicGate()
 	if w.capture == nil {
+		// Nothing is running, so nothing still holds the gate's Filter.
+		w.stopMusicGate()
 		return
 	}
 	apiKey := config.LoadKey(w.settings.Provider)
@@ -700,6 +698,13 @@ func (w *Window) restartTranslator() {
 		// is a notice rather than an error state — but it has to be said. It
 		// used to return in silence, and pressing 2 with the key forgotten
 		// looked exactly like the key binding being broken.
+		//
+		// The gate stays with the session it belongs to. It used to be
+		// retired above this return, and the translator that kept running
+		// still held its Filter: a gate with no worker never changes its
+		// mind, so one retired during a song withheld every chunk for the
+		// rest of the session — with no ♪ on screen to say why, and no
+		// slider that reached it.
 		slog.Warn("settings change needs a session restart, but the API key is gone")
 		w.showNotice(config.ProviderMenuText[w.settings.Provider] +
 			" API key required — the change will apply next time you start")
@@ -709,6 +714,12 @@ func (w *Window) restartTranslator() {
 		w.translator.Stop()
 		w.translator = nil
 	}
+	// The old gate's Filter is captured in the old translator's options; a
+	// fresh translator needs a fresh gate or the toggle-off case would keep
+	// filtering for ever. After the Stop, so the old session's sender is
+	// never fed through a gate whose worker has gone; before makeTranslator,
+	// which builds the next gate over this field.
+	w.stopMusicGate()
 	// The player outlives the translator here. Without this, audio the
 	// freeze gate holds from the old session's opening would play in front of
 	// the new session's first words — possibly in the other language.
