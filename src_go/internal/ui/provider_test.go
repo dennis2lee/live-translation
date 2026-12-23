@@ -148,7 +148,7 @@ func TestARestartUsesTheChosenProvidersKey(t *testing.T) {
 		got = key
 		return nil, errors.New("no network in tests")
 	}
-	w.restartTranslator()
+	w.restartTranslator(restartForSettings)
 	if got != "sk-openai" {
 		t.Errorf("the restarted translator was given %q", got)
 	}

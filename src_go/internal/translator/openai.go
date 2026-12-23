@@ -191,6 +191,12 @@ func openAIConfig(cfg SessionConfig) map[string]any {
 // lock Close needs.
 var openAIWriteTimeout = 10 * time.Second
 
+// openAICloseFrameTimeout bounds the close frame. On a working link it
+// leaves at once; it waits only when the socket's buffers are already full —
+// between two sends on a link that has stopped — and then nobody is reading
+// it. It was a second, which Stop paid for every such session.
+const openAICloseFrameTimeout = 200 * time.Millisecond
+
 func (s *openAISession) write(v any) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -288,15 +294,25 @@ func (s *openAISession) Close() error {
 		if s.timer != nil {
 			s.timer.Stop()
 		}
-		// The close frame and the socket first, and without the write lock:
-		// gorilla allows both alongside a write, and a write stalled on a
-		// server that stopped reading held that lock — Close waited behind
-		// it (the red team's second round). Closing the socket is what
-		// unblocks the stalled write.
-		_ = s.conn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
-		err = s.conn.Close()
-		s.wmu.Lock()
+		// The socket first, and never behind a write: a write stalled on a
+		// server that stopped reading holds the write lock — Close waited
+		// behind it (the red team's second round) — and closing the socket
+		// is what unblocks it.
+		//
+		// The close frame only when no write is under way. Gorilla lets it
+		// go alongside a write, but it queues behind that write's frame for
+		// its whole deadline, so behind a stalled send every Close cost a
+		// second, and Stop paid it once per session it closed. A session
+		// that was mid-write is cut off without the courtesy; the server
+		// sees the socket close instead.
+		if s.wmu.TryLock() {
+			_ = s.conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(openAICloseFrameTimeout))
+			err = s.conn.Close()
+		} else {
+			err = s.conn.Close()
+			s.wmu.Lock()
+		}
 		// Under the write lock, never outside it. SendAudio runs the
 		// resampler holding this lock, and on macOS that is libsoxr: closing
 		// it while a send was converting freed the handle under the C call,

@@ -518,11 +518,101 @@ func TestCloseDoesNotWaitForAStalledWrite(t *testing.T) {
 	<-sending
 	time.Sleep(300 * time.Millisecond) // long enough for the writer to stall
 	done := make(chan struct{})
+	start := time.Now()
 	go func() { _ = s.Close(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close waited behind a stalled write")
+	}
+	// The close frame waited behind the stalled write for its whole
+	// deadline, a second, and Stop paid it once per session it closed.
+	// Measured: well under a millisecond with the frame skipped, 200 ms
+	// with it sent anyway, so 100 ms pins the skip as well as the deadline.
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Errorf("Close took %v behind a stalled write", d)
+	}
+}
+
+// A session closed while nothing is being written still says goodbye: the
+// server gets a normal close frame, not a dropped socket.
+func TestAQuietCloseSendsACloseFrame(t *testing.T) {
+	up := websocket.Upgrader{}
+	code := make(chan int, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				var ce *websocket.CloseError
+				if errors.As(err, &ce) {
+					code <- ce.Code
+				} else {
+					code <- -1
+				}
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	oldEP := OpenAIEndpoint
+	OpenAIEndpoint = "ws" + strings.TrimPrefix(srv.URL, "http")
+	defer func() { OpenAIEndpoint = oldEP }()
+
+	s := openFake(t, SessionConfig{})
+	if err := s.SendAudio(make([]byte, 3200)); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	select {
+	case c := <-code:
+		if c != websocket.CloseNormalClosure {
+			t.Errorf("the server saw close code %d, want %d", c, websocket.CloseNormalClosure)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server never saw the session end")
+	}
+}
+
+// A send that failed on its deadline leaves the socket's buffers full and
+// the write lock free, so Close does try the close frame — and gorilla
+// refuses it at once, because a failed write is remembered. This pins that
+// behaviour of gorilla's, which is what makes this case cost nothing; it
+// passed before the TryLock change too, and does not pin
+// openAICloseFrameTimeout, which no test reaches.
+func TestCloseAfterAFailedSendDoesNotWait(t *testing.T) {
+	old := openAIWriteTimeout
+	openAIWriteTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { openAIWriteTimeout = old })
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		<-r.Context().Done() // upgrade, then never read
+	}))
+	defer srv.Close()
+	oldEP := OpenAIEndpoint
+	OpenAIEndpoint = "ws" + strings.TrimPrefix(srv.URL, "http")
+	defer func() { OpenAIEndpoint = oldEP }()
+
+	s := openFake(t, SessionConfig{})
+	chunk := tone(16000, 16000, 440)
+	deadline := time.Now().Add(5 * time.Second)
+	for s.SendAudio(chunk) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a send to a server that stopped reading never failed")
+		}
+	}
+	start := time.Now()
+	_ = s.Close()
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Errorf("Close took %v after a failed send", d)
 	}
 }
 

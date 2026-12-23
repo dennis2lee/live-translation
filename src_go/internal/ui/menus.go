@@ -43,6 +43,10 @@ type menuBar struct {
 	lineCounts map[int]*fyne.MenuItem
 
 	deviceMenu *fyne.Menu
+	// devices pairs each item in deviceMenu with the device name it chooses,
+	// "" for the system default, so sync can move the check mark. A slice,
+	// not a map: two devices may share a name, and both are the setting.
+	devices []deviceItem
 
 	// builtLabels is what sync last rebuilt the menu with. See sync.
 	built       bool
@@ -141,8 +145,9 @@ func newMenuBar(w *Window) *menuBar {
 	linesMenu := fyne.NewMenuItem("Caption Lines", nil)
 	linesMenu.ChildMenu = fyne.NewMenu("", lineItems...)
 
-	// A USB interface can be plugged or unplugged at any time, so the device
-	// list is rebuilt whenever the menu is opened.
+	// A USB interface can be plugged or unplugged at any time. The list is
+	// read when the menu is built and again on Refresh Device List — not
+	// each time the menu opens, which Fyne gives no hook for.
 	m.deviceMenu = fyne.NewMenu("")
 	deviceMenu := fyne.NewMenuItem("Audio Input", nil)
 	deviceMenu.ChildMenu = m.deviceMenu
@@ -190,15 +195,22 @@ func newMenuBar(w *Window) *menuBar {
 	return m
 }
 
-// populateDevices fills the submenu with the detected input devices.
+type deviceItem struct {
+	name string
+	item *fyne.MenuItem
+}
+
+// populateDevices fills the submenu with the detected input devices. The
+// check mark is sync's: set here once, it stayed on the old device after a
+// change from Preferences or Reset until the list was next refreshed.
 func (m *menuBar) populateDevices() {
 	w := m.win
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItem("System Default Input", func() { w.chooseDevice("") }),
 	}
-	items[0].Checked = w.settings.AudioDeviceName == ""
+	m.devices = []deviceItem{{name: "", item: items[0]}}
 
-	devices := audio.ListInputDevices()
+	devices := listInputDevices()
 	if len(devices) == 0 {
 		none := fyne.NewMenuItem("(no input device found)", nil)
 		none.Disabled = true
@@ -208,11 +220,18 @@ func (m *menuBar) populateDevices() {
 		for _, dev := range devices {
 			name := dev.Name
 			item := fyne.NewMenuItem(deviceLabel(dev), func() { w.chooseDevice(name) })
-			item.Checked = name == w.settings.AudioDeviceName
+			m.devices = append(m.devices, deviceItem{name: name, item: item})
 			items = append(items, item)
 		}
 	}
 	m.deviceMenu.Items = items
+	m.syncDevices()
+}
+
+func (m *menuBar) syncDevices() {
+	for _, d := range m.devices {
+		d.item.Checked = d.name == m.win.settings.AudioDeviceName
+	}
 }
 
 // sync brings every checkable item and label into line with the settings.
@@ -259,6 +278,7 @@ func (m *menuBar) sync() {
 	for n, item := range m.lineCounts {
 		item.Checked = n == s.MaxLines
 	}
+	m.syncDevices()
 
 	// Rebuilt only when a label has moved, where the platform allows it.
 	//
@@ -283,11 +303,12 @@ func (m *menuBar) sync() {
 	rebuildMenu(m.menu)
 }
 
-// Indirected for the tests: which platform's rule applies, and how often the
-// menu is really rebuilt.
+// Indirected for the tests: which platform's rule applies, how often the menu
+// is really rebuilt, and which input devices the menu lists.
 var (
-	menuStateIsLive = platform.MenuStateIsLive
-	rebuildMenu     = func(menu *fyne.MainMenu) { menu.Refresh() }
+	listInputDevices = audio.ListInputDevices
+	menuStateIsLive  = platform.MenuStateIsLive
+	rebuildMenu      = func(menu *fyne.MainMenu) { menu.Refresh() }
 )
 
 // directionItemLabel is a direction menu item: "Korean→Spanish (1)".
@@ -309,7 +330,8 @@ func (w *Window) chooseDevice(name string) {
 	if name == w.settings.AudioDeviceName {
 		return
 	}
+	// The check mark moves in sync, which update reaches. Re-listing the
+	// devices and rebuilding here as well cost a second rebuild — on macOS a
+	// leaked menu — for an item the user had just found in the list.
 	w.update(func(s *config.Settings) { s.AudioDeviceName = name })
-	w.menus.populateDevices()
-	w.menus.menu.Refresh()
 }

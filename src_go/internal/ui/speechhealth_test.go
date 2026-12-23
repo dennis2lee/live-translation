@@ -357,6 +357,34 @@ func TestCaptionsWithoutSpeechReconnectThenAreSaidOnce(t *testing.T) {
 	}
 }
 
+// With the key gone the reconnect cannot happen, and the notice says that —
+// not "the change will apply next time you start", which is what a settings
+// change gets, about a change nobody made.
+func TestAReconnectWithNoKeySaysItCannotReconnect(t *testing.T) {
+	w, _ := speakingWindow(t)
+	builds := 0
+	w.buildTranslator = func(*audio.Ring, string) (*translator.Translator, error) {
+		builds++
+		return nil, errors.New("no network in tests")
+	}
+	w.startPlayer()
+	start := time.Now()
+	w.speech.since = start
+	w.audioAt.Store(0)
+	for at := time.Second; at <= noSpeechSeconds+time.Second; at += time.Second {
+		now := start.Add(at)
+		w.speech.noteCaption(now, time.Unix(0, w.audioAt.Load()))
+		w.speech.lastTick = now.Add(-tickInterval)
+		w.checkSpeech(now)
+	}
+	if builds != 0 {
+		t.Fatal("a translator was built with no key stored — this is not the path under test")
+	}
+	if !strings.Contains(w.notice, "cannot reconnect") || strings.Contains(w.notice, "next time you start") {
+		t.Errorf("notice = %q", w.notice)
+	}
+}
+
 // After noSpeechRestartEvery, captions without speech reconnect again.
 func TestALaterLossOfSpeechReconnectsAgain(t *testing.T) {
 	w, _ := speakingWindow(t)

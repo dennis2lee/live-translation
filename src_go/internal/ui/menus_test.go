@@ -6,6 +6,7 @@ import (
 
 	"fyne.io/fyne/v2"
 
+	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
 	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 )
@@ -342,5 +343,88 @@ func TestTheMenuBarUsesThePlatformsRule(t *testing.T) {
 		t.Fatalf("the menu reads its state live here, and it was rebuilt %d times for two mutes", n)
 	} else if !live && n < 2 {
 		t.Fatalf("the menu does not read its state live here, and it was rebuilt %d times for two mutes", n)
+	}
+}
+
+// The Audio Input check mark follows the setting however it changed. It was
+// set only when the list was read, so a device chosen in Preferences or put
+// back by Reset to Defaults left the mark on the old one until Refresh Device
+// List — on every platform.
+func TestTheDeviceCheckMarkFollowsTheSetting(t *testing.T) {
+	w := newTestWindow(t)
+	m := w.menus
+	systemDefault := m.deviceMenu.Items[0]
+	scarlett := fyne.NewMenuItem("Scarlett 2i2", nil)
+	m.devices = append(m.devices, deviceItem{name: "Scarlett 2i2", item: scarlett})
+	if !systemDefault.Checked {
+		t.Fatal("the system default is not marked with no device set")
+	}
+
+	w.update(func(s *config.Settings) { s.AudioDeviceName = "Scarlett 2i2" })
+	if systemDefault.Checked || !scarlett.Checked {
+		t.Errorf("after choosing a device elsewhere: default %v, Scarlett %v",
+			systemDefault.Checked, scarlett.Checked)
+	}
+
+	w.ResetSettings()
+	if !systemDefault.Checked || scarlett.Checked {
+		t.Errorf("after Reset to Defaults: default %v, Scarlett %v",
+			systemDefault.Checked, scarlett.Checked)
+	}
+}
+
+// Choosing a device from the menu marks it and does nothing more. It used to
+// re-list the devices and rebuild the whole menu a second time — on macOS a
+// second leaked menu — for an item the user had just found in the list. The
+// re-listing replaces every item, so an item that is still the one marked
+// shows it was not done.
+func TestChoosingADeviceMarksItWithoutReListing(t *testing.T) {
+	w := newTestWindow(t)
+	m := w.menus
+	scarlett := fyne.NewMenuItem("Scarlett 2i2", nil)
+	m.devices = append(m.devices, deviceItem{name: "Scarlett 2i2", item: scarlett})
+
+	w.chooseDevice("Scarlett 2i2")
+
+	if !scarlett.Checked {
+		t.Error("the chosen device is not marked")
+	}
+	if last := m.devices[len(m.devices)-1]; last.item != scarlett {
+		t.Error("choosing a device re-listed every device")
+	}
+}
+
+// Refresh Device List marks the device in use as soon as the list is read —
+// the default or a named device. It rebuilds the menu itself, without going
+// through sync, so a list read with no marks stayed unmarked until the next
+// setting changed.
+func TestARefreshedDeviceListMarksTheDeviceInUse(t *testing.T) {
+	w := newTestWindow(t)
+	m := w.menus
+	was := listInputDevices
+	t.Cleanup(func() { listInputDevices = was })
+	listInputDevices = func() []audio.InputDevice {
+		return []audio.InputDevice{{Name: "Scarlett 2i2"}, {Name: "MacBook Air Microphone"}}
+	}
+	labelled := func(name string) *fyne.MenuItem {
+		for _, item := range m.deviceMenu.Items {
+			if strings.HasPrefix(item.Label, name) {
+				return item
+			}
+		}
+		t.Fatalf("no item for %q in the device menu", name)
+		return nil
+	}
+
+	m.populateDevices()
+	if !m.deviceMenu.Items[0].Checked || labelled("Scarlett 2i2").Checked {
+		t.Error("with no device set, the system default is not the only one marked")
+	}
+
+	w.settings.AudioDeviceName = "Scarlett 2i2"
+	m.populateDevices()
+	if m.deviceMenu.Items[0].Checked || !labelled("Scarlett 2i2").Checked ||
+		labelled("MacBook Air Microphone").Checked {
+		t.Error("with Scarlett 2i2 set, it is not the only one marked")
 	}
 }

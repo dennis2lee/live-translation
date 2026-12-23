@@ -3,7 +3,6 @@ package ui
 import (
 	"errors"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -181,7 +180,7 @@ func TestARestartWithNoKeyKeepsTheRunningGate(t *testing.T) {
 		return nil, errors.New("no network in tests")
 	}
 
-	w.restartTranslator()
+	w.restartTranslator(restartForSettings)
 
 	if built {
 		t.Fatal("a translator was built with no key stored — this is not the path under test")
@@ -215,7 +214,7 @@ func TestARestartRetiresTheOldGateBeforeBuildingTheNext(t *testing.T) {
 		return nil, errors.New("no network in tests")
 	}
 
-	w.restartTranslator()
+	w.restartTranslator(restartForSettings)
 
 	if !built {
 		t.Fatal("no translator was built with a key stored — this is not the path under test")
@@ -230,10 +229,78 @@ func TestARestartWithNothingRunningRetiresTheGate(t *testing.T) {
 	w := gatedWindow(t)
 	w.musicFilter()
 
-	w.restartTranslator()
+	w.restartTranslator(restartForSettings)
 
 	if w.musicGate != nil {
 		t.Error("a gate was left with no capture and no session behind it")
+	}
+}
+
+// The ♪ is shown while the gate holds audio back from a session that is still
+// trying, and not beside an error: a translator that gave up keeps its gate
+// until Stop, and a gate closed then never reopens.
+func TestTheNoteIsNotShownBesideAnError(t *testing.T) {
+	closed := func() bool { return true }
+	open := func() bool { return false }
+	for _, c := range []struct {
+		state translator.State
+		gate  func() bool
+		want  bool
+	}{
+		{translator.StateRunning, closed, true},
+		{translator.StateConnecting, closed, true},
+		{translator.StateRunning, open, false},
+		{translator.StateRunning, nil, false},
+		{translator.StateError, closed, false},
+	} {
+		if got := musicNoteShown(c.state, c.gate); got != c.want {
+			t.Errorf("state %s, gate set %v: shown %v, want %v", c.state, c.gate != nil, got, c.want)
+		}
+	}
+}
+
+// holdGateShut makes every gate report closed, as one holding back a song.
+func holdGateShut(t *testing.T) {
+	t.Helper()
+	was := gateIsClosed
+	t.Cleanup(func() { gateIsClosed = was })
+	gateIsClosed = func(*classify.Gate) bool { return true }
+}
+
+// The error clears the ♪ at once, with the gate still shut.
+func TestAnErrorClearsTheNote(t *testing.T) {
+	w := gatedWindow(t)
+	w.musicFilter()
+	holdGateShut(t)
+	w.onStateChanged(translator.StateRunning, "")
+	if !w.view.MusicGated() {
+		t.Fatal("a shut gate on a running session shows no ♪ — this is not the path under test")
+	}
+
+	w.onStateChanged(translator.StateError, "Repeated connection failures")
+
+	if w.view.MusicGated() {
+		t.Error("the ♪ is still beside the error")
+	}
+}
+
+// And the tick does not put it back: it reads the gate twice a second, and a
+// gate shut when the translator gave up stays shut.
+func TestTheTickKeepsTheNoteOffBesideAnError(t *testing.T) {
+	w := gatedWindow(t)
+	w.musicFilter()
+	holdGateShut(t)
+	w.state = translator.StateRunning
+	w.onTick()
+	if !w.view.MusicGated() {
+		t.Fatal("a shut gate on a running session shows no ♪ after a tick — this is not the path under test")
+	}
+
+	w.state = translator.StateError
+	w.onTick()
+
+	if w.view.MusicGated() {
+		t.Error("the tick put the ♪ back beside the error")
 	}
 }
 
@@ -274,13 +341,31 @@ func TestARunningGateGivesAPredicate(t *testing.T) {
 	// A fresh gate is open, so comparing return values cannot tell the live
 	// method from a wrapper that always says no — and that wrapper is the
 	// mistake worth catching, because it would sit out the whole reserve at
-	// every reconnect and look like the feature simply never fires. The gate
-	// cannot be closed from this package without a test-only door in
-	// classify, so pin the handover itself: the predicate must *be* the
-	// gate's method, not a closure over a value read once.
-	want := reflect.ValueOf(gate.Closed).Pointer()
-	if got := reflect.ValueOf(quiet).Pointer(); got != want {
-		t.Error("the predicate is a wrapper, not the gate's own Closed method")
+	// every reconnect and look like the feature simply never fires. So hold
+	// the gate shut through the seam and check the predicate follows it both
+	// ways: a closure over a value read once would not.
+	shut := false
+	was := gateIsClosed
+	t.Cleanup(func() { gateIsClosed = was })
+	gateIsClosed = func(g *classify.Gate) bool { return g == gate && shut }
+	shut = true
+	if !quiet() {
+		t.Error("the gate is shut and the predicate says it is open")
+	}
+	shut = false
+	if quiet() {
+		t.Error("the gate opened again and the predicate still says shut")
+	}
+
+	// The predicate belongs to the session it was built for. The supervisor
+	// reads it on its own goroutine, and a restart replaces w.musicGate on
+	// the UI goroutine: reading the field there would race, and read a nil
+	// gate once the old one is retired.
+	shut = true
+	w.musicGate = classify.NewGate(nil, classify.DefaultTuning())
+	t.Cleanup(gate.Close) // the window's shutdown retires the newer one
+	if !quiet() {
+		t.Error("the predicate followed the window's newer gate, not the one it was built for")
 	}
 }
 

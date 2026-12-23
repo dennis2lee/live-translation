@@ -234,7 +234,7 @@ func (w *Window) checkSpeechArrives(now time.Time) {
 			"seconds_without_speech", silent, "provider", w.settings.Provider)
 		w.showNotice("The service stopped sending speech — reconnecting")
 		w.speech.restartedAt = now
-		w.restartTranslator()
+		w.restartTranslator(restartToReconnect)
 		// The new session gets its own noSpeechSeconds.
 		w.speech.since = now
 		w.speech.textRun = time.Time{}

@@ -554,7 +554,7 @@ func TestARestartDropsTheHeldTail(t *testing.T) {
 		return nil, errors.New("no network in tests")
 	}
 
-	w.restartTranslator()
+	w.restartTranslator(restartForSettings)
 	if _, resets := player.speechCounts(); resets != 1 {
 		t.Errorf("ResetSpeech called %d times on a restart, want 1", resets)
 	}

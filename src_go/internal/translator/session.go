@@ -2,12 +2,16 @@ package translator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"regexp"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
@@ -72,14 +76,57 @@ type sessionOpener func(ctx context.Context, handle string) (liveSession, error)
 
 // genaiSession adapts the SDK's session to liveSession.
 type genaiSession struct {
-	session *genai.Session
+	session genaiConn
 }
 
+// genaiConn is the part of *genai.Session used here — an interface only so
+// a test can hold a write open, which a real socket does only when its
+// buffers happen to fill.
+type genaiConn interface {
+	SendRealtimeInput(genai.LiveRealtimeInput) error
+	Receive() (*genai.LiveServerMessage, error)
+	Close() error
+}
+
+var _ genaiConn = (*genai.Session)(nil)
+
+// geminiWriteTimeout bounds one send, as openAIWriteTimeout does OpenAI's. The
+// SDK keeps its socket to itself, so there is no write deadline to set: a
+// timer closes the session instead, which is what unblocks a write and ends
+// the receive loop. Without it a network that stopped carrying packets in
+// mid-session left sendLoop blocked, the dot green and the captions stopped,
+// until the system gave up on the connection or the 59-minute self-warning
+// swapped the session.
+//
+// Ten seconds from when the write blocks, which is only once the socket's
+// send buffer is full: on loopback TLS 125 chunks (about 550 KB) went in
+// first. On a real route the buffer's fill time comes first, and it was not
+// measured. A healthy link would need to be under about 3.5 kbit/s to hold
+// one frame that long. If the network is still gone, the reconnects that
+// follow fail and the run ends in StateError ("Repeated connection
+// failures") — a red dot, where it used to sit green and silent.
+var geminiWriteTimeout = 10 * time.Second
+
 func (g *genaiSession) SendAudio(chunk []byte) error {
-	return g.session.SendRealtimeInput(genai.LiveRealtimeInput{
+	stalled := make(chan struct{})
+	timer := time.AfterFunc(geminiWriteTimeout, func() {
+		close(stalled)
+		slog.Warn("a send to the service has not finished — closing the session",
+			"after", geminiWriteTimeout)
+		_ = g.session.Close()
+	})
+	err := g.session.SendRealtimeInput(genai.LiveRealtimeInput{
 		Audio: &genai.Blob{Data: chunk, MIMEType: AudioMIME},
 	})
+	if !timer.Stop() {
+		// The session is closed whether or not this write got through.
+		<-stalled
+		return fmt.Errorf("%w for %v (%v)", errSendStalled, geminiWriteTimeout, err)
+	}
+	return err
 }
+
+var errSendStalled = errors.New("send stalled")
 
 func (g *genaiSession) Receive() (Message, error) {
 	raw, err := g.session.Receive()
@@ -173,13 +220,114 @@ func newGenaiOpener(apiKey string, cfg SessionConfig) (sessionOpener, error) {
 	if err != nil {
 		return nil, err
 	}
+	return genaiOpenerFor(client, cfg), nil
+}
+
+// genaiOpenerFor opens sessions on client; split from newGenaiOpener so a
+// test can point the client at a local server and still run this path.
+func genaiOpenerFor(client *genai.Client, cfg SessionConfig) sessionOpener {
 	return func(ctx context.Context, handle string) (liveSession, error) {
-		session, err := client.Live.Connect(ctx, Model, cfg.build(handle))
+		session, err := connectGenai(ctx, client, cfg.build(handle))
 		if err != nil {
 			return nil, err
 		}
 		return &genaiSession{session: session}, nil
-	}, nil
+	}
+}
+
+// geminiConnectSem serialises Gemini connects: connectGenai reaches the SDK's
+// socket through gorilla's DefaultDialer, which is a global. A channel, not a
+// mutex, so waiting for it hears the context too.
+var geminiConnectSem = make(chan struct{}, 1)
+
+// connectGenai is client.Live.Connect, made to honour ctx. The SDK takes a
+// context and ignores it: it dials with websocket.DefaultDialer.Dial (only
+// the dialer's own 45 s handshake limit) and then waits for setupComplete
+// with no limit at all, so a server that accepted the socket and never
+// answered held the open for as long as the connection lasted — after Stop,
+// after OpenTimeout, for ever. The supervisor already stopped waiting for it;
+// the goroutine and the socket stayed.
+//
+// The socket is reachable only at the dial, so for the length of one connect
+// the DefaultDialer's NetDialContext is replaced with one that records the
+// connection it makes, and ctx ending closes it. That ends whatever phase the
+// SDK is in — TCP, TLS, the upgrade, the setup write or the wait — with an
+// error. The SDK is the only user of the DefaultDialer here (the OpenAI
+// session builds its own, see netroute.Install), and every read of it it
+// makes happens inside Connect, under geminiConnectSem. Only NetDialContext
+// is hooked: nothing here sets the dialer's NetDial or NetDialTLSContext,
+// and either would take the dial past the hook.
+func connectGenai(ctx context.Context, client *genai.Client, cfg *genai.LiveConnectConfig) (*genai.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case geminiConnectSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-geminiConnectSem }()
+
+	d := websocket.DefaultDialer
+	orig := d.NetDialContext
+	defer func() { d.NetDialContext = orig }()
+	base := orig
+	if base == nil {
+		var nd net.Dialer
+		base = nd.DialContext
+	}
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+		ended bool
+	)
+	d.NetDialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		// The SDK dials with a background context; make ctx reach the
+		// name lookup and the TCP connect as well.
+		dctx, cancel := context.WithCancel(dctx)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		c, err := base(dctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if ended {
+			_ = c.Close()
+			return nil, ctx.Err()
+		}
+		conns = append(conns, c)
+		return c, nil
+	}
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		ended = true
+		cs := conns
+		mu.Unlock()
+		for _, c := range cs {
+			_ = c.Close()
+		}
+	})
+	session, err := client.Live.Connect(ctx, Model, cfg)
+	if !stopWatch() {
+		// ctx ended while the SDK was connecting, and its socket was
+		// closed under it. A session the SDK returned anyway is dead.
+		if session != nil {
+			_ = session.Close()
+		}
+		return nil, fmt.Errorf("gemini: open abandoned: %w", ctx.Err())
+	}
+	if err != nil {
+		// The SDK does not close its socket when the setup write fails.
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	return session, nil
 }
 
 // SessionConfig is what every session is opened with. Surviving 30 minutes

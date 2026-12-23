@@ -545,7 +545,7 @@ func (w *Window) applySessionChanges(old config.Settings) {
 		})
 	}
 	if sessionNeedsRestart(old, next) {
-		w.restartTranslator()
+		w.restartTranslator(restartForSettings)
 	}
 }
 
@@ -684,9 +684,21 @@ func (w *Window) applySpeechChanges(old config.Settings) {
 	}
 }
 
+// Why a session is being restarted, as the end of the notice shown when it
+// cannot be: the key has gone, and the running session carries on.
+const (
+	// A setting the running session cannot pick up changed.
+	restartForSettings = "the change will apply next time you start"
+	// The session is being reopened because something in it went wrong;
+	// nothing was changed, so nothing waits for the next start.
+	restartToReconnect = "cannot reconnect"
+)
+
 // restartTranslator reopens only the translator session, keeping audio and the
-// transcript.
-func (w *Window) restartTranslator() {
+// transcript. why ends the notice shown if the key is missing: the speech
+// watchdog's reconnect used to say "the change will apply next time you
+// start" about a change nobody had made.
+func (w *Window) restartTranslator(why string) {
 	if w.capture == nil {
 		// Nothing is running, so nothing still holds the gate's Filter.
 		w.stopMusicGate()
@@ -705,9 +717,9 @@ func (w *Window) restartTranslator() {
 		// mind, so one retired during a song withheld every chunk for the
 		// rest of the session — with no ♪ on screen to say why, and no
 		// slider that reached it.
-		slog.Warn("settings change needs a session restart, but the API key is gone")
+		slog.Warn("the session needs a restart, but the API key is gone", "why", why)
 		w.showNotice(config.ProviderMenuText[w.settings.Provider] +
-			" API key required — the change will apply next time you start")
+			" API key required — " + why)
 		return
 	}
 	if w.translator != nil {
@@ -1346,6 +1358,7 @@ func (w *Window) onTurnComplete() {
 func (w *Window) onStateChanged(state translator.State, detail string) {
 	w.state = state
 	w.errorDetail = detail
+	w.view.SetMusicGated(musicNoteShown(w.state, w.gateClosed()))
 	w.syncActions()
 	w.refreshOverlay()
 }
@@ -1388,7 +1401,7 @@ func (w *Window) onTick() {
 	if known {
 		w.checkInputLevel(peak)
 	}
-	w.view.SetMusicGated(w.musicGate != nil && w.musicGate.Closed())
+	w.view.SetMusicGated(musicNoteShown(w.state, w.gateClosed()))
 	// A notice expires on its own, so the overlay has to be refreshed even when
 	// nothing else changed.
 	if w.notice != "" && time.Now().After(w.noticeUntil) {
@@ -1624,6 +1637,15 @@ func deviceLabel(d audio.InputDevice) string {
 		d.Channels, d.DefaultSampleRate)
 }
 
+// musicNoteShown is whether the ♪ belongs on screen: the gate is holding
+// audio back from a session that is still trying. A translator that has given
+// up stops sending but keeps its gate until Stop, and a gate closed at that
+// moment never reopens — its Filter is no longer fed — so the ♪ stood beside
+// the red dot, explaining a silence that the error already explains.
+func musicNoteShown(state translator.State, gateClosed func() bool) bool {
+	return state != translator.StateError && gateClosed != nil && gateClosed()
+}
+
 // gateClosed is the predicate adaptive session prep waits on: the music gate
 // holding audio back, which is when a session swap cannot be heard.
 //
@@ -1637,8 +1659,12 @@ func (w *Window) gateClosed() func() bool {
 	if gate == nil {
 		return nil
 	}
-	return gate.Closed
+	return func() bool { return gateIsClosed(gate) }
 }
+
+// gateIsClosed is Gate.Closed, indirected so a test can hold a gate shut
+// without playing it a song.
+var gateIsClosed = (*classify.Gate).Closed
 
 // heldModifiers is the set of modifier keys down right now, from the desktop
 // driver; none where the driver cannot say. A variable so a test can hold one.
