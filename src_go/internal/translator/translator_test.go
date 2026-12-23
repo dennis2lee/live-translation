@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -861,4 +862,204 @@ func TestSessionConfigMatchesTheModelContract(t *testing.T) {
 	if len(plain.InputAudioTranscription.CustomVocabulary) != 0 {
 		t.Error("an empty vocabulary was sent")
 	}
+}
+
+// stalledSession is a connection that has stopped carrying anything without
+// failing: a send blocks, as a full socket buffer does, until it is closed.
+type stalledSession struct {
+	done    chan struct{}
+	once    sync.Once
+	sending atomic.Int32
+}
+
+func (s *stalledSession) SendAudio([]byte) error {
+	s.sending.Add(1)
+	<-s.done
+	return errors.New("use of closed network connection")
+}
+
+func (s *stalledSession) Receive() (Message, error) {
+	<-s.done
+	return Message{}, errors.New("use of closed network connection")
+}
+
+func (s *stalledSession) Close() error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+func (s *stalledSession) isClosed() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop must not wait for a send that only closing the session can end.
+//
+// The exit path waited for the sender and closed the sessions afterwards. With
+// the network stalled — up, but carrying nothing — the sender sat in SendAudio,
+// so Stop ran out its six seconds on the UI goroutine and returned with the
+// session still open and three goroutines behind it. Measured before the fix:
+// 6.002 s, session open, 3 goroutines left.
+func TestStoppingDoesNotWaitBehindAStalledSend(t *testing.T) {
+	fastTiming(t)
+	ring := audio.NewRing(audio.ChunkBytes * 8)
+	session := &stalledSession{done: make(chan struct{})}
+	tr, err := New(Options{Ring: ring, open: func(context.Context, string) (liveSession, error) {
+		return session, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	ring.Write(make([]byte, audio.ChunkBytes))
+	waitFor(t, "the send to stall", func() bool { return session.sending.Load() > 0 })
+
+	began := time.Now()
+	tr.Stop()
+	if took := time.Since(began); took > stopJoinTimeout/3 {
+		t.Fatalf("Stop took %v behind a stalled send", took.Round(time.Millisecond))
+	}
+	if !session.isClosed() {
+		t.Fatal("the stalled session was left open")
+	}
+	select {
+	case <-tr.done:
+	default:
+		t.Fatal("the run was still going when Stop returned")
+	}
+}
+
+// A replaced session closing must not take the session held after it along.
+//
+// With two swaps inside one warm-up (A→B→C), A is closed as stale while B is
+// the one being held back to cover C. A's watchdog wakes on A closing, and
+// what it retires has to be A — which is no longer held, so nothing. Retiring
+// whatever is held would close B mid-sentence. Found by the red team as a
+// surviving mutant (retireIf → retireAny).
+func TestAStaleCloseDoesNotTakeTheNextHeldSessionWithIt(t *testing.T) {
+	fastTiming(t)
+	RetireGrace = 5 * time.Second
+	a, b, c := newFakeSession(nil), newFakeSession(nil), newFakeSession(nil)
+	opener := &recordingOpener{build: func(attempt int) (liveSession, error) {
+		switch attempt {
+		case 0:
+			return a, nil
+		case 1:
+			return b, nil
+		}
+		return c, nil
+	}}
+	col := &collector{}
+	tr, err := New(Options{Ring: audio.NewRing(audio.ChunkBytes * 4), open: opener.open, Callbacks: col.callbacks()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Stop()
+	swaps := func(n int) func() bool {
+		return func() bool { col.mu.Lock(); defer col.mu.Unlock(); return col.reconnects == n }
+	}
+	waitFor(t, "running", func() bool { return tr.State() == StateRunning })
+	a.push(Message{GoAway: true, GoAwayLeft: 50 * time.Second})
+	waitFor(t, "the first swap", swaps(1))
+	time.Sleep(30 * time.Millisecond) // past MinSessionSeconds
+	b.push(Message{GoAway: true, GoAwayLeft: 50 * time.Second})
+	waitFor(t, "the second swap", swaps(2))
+	waitFor(t, "the stale session to close", a.isClosed)
+	time.Sleep(100 * time.Millisecond) // the watchdog's turn
+	if b.isClosed() {
+		t.Fatal("the session now held back was closed along with the stale one")
+	}
+	if c.isClosed() {
+		t.Fatal("the live session was closed")
+	}
+}
+
+// A session whose send failed is closed at the swap, not whenever the
+// replacement next speaks.
+//
+// A failed send marks the holder closed without closing the session. If the
+// socket is really gone the receive loop ends and closes it; if it is not —
+// a write deadline, say — the retirement watchdog saw "closed" and stood
+// down, and the session stayed open until the replacement's first audio. In a
+// room where nobody is speaking that is the next swap, an hour away.
+func TestASessionWhoseSendFailedIsClosedAtTheSwap(t *testing.T) {
+	fastTiming(t)
+	ring := audio.NewRing(audio.ChunkBytes * 8)
+	broken := newFakeSession(nil) // its Receive goes on blocking: the socket is up
+	broken.sendErr = errors.New("write tcp: i/o timeout")
+	quiet := newFakeSession(nil) // the replacement never says a word
+
+	opener := &recordingOpener{build: func(attempt int) (liveSession, error) {
+		if attempt == 0 {
+			return broken, nil
+		}
+		return quiet, nil
+	}}
+	tr, err := New(Options{Ring: ring, open: opener.open})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Stop()
+
+	waitFor(t, "the first session", func() bool { return opener.attempts() >= 1 })
+	ring.Write(make([]byte, audio.ChunkBytes))
+	waitFor(t, "a replacement session", func() bool { return opener.attempts() >= 2 })
+	waitFor(t, "the failed session to be closed", broken.isClosed)
+	if quiet.isClosed() {
+		t.Fatal("the replacement was closed with it")
+	}
+}
+
+// A session that opens in the instant the run is stopped belongs to nobody
+// yet, and still has to be closed.
+//
+// The supervisor is handed it, sees the run is over and returns; the exit
+// path closes the active, warming and retiring sessions, and this one is none
+// of them. Its receive loop looks at the context only between messages, so on
+// a line with nothing arriving it stayed open. The lock is held here to stop
+// the supervisor exactly between the two.
+func TestASessionThatOpensAsTheRunStopsIsClosed(t *testing.T) {
+	fastTiming(t)
+	session := newFakeSession(nil)
+	opening, release := make(chan struct{}), make(chan struct{})
+	tr, err := New(Options{Ring: audio.NewRing(audio.ChunkBytes * 8),
+		open: func(context.Context, string) (liveSession, error) {
+			close(opening)
+			<-release
+			return session, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Stop()
+
+	// Not before the open is under way: the supervisor takes the lock on
+	// its way there, and held any earlier the session never opens at all —
+	// which closes it down the other, already correct, path.
+	<-opening
+	tr.mu.Lock()
+	close(release)
+	// The session opens and its loop settles into Receive; the supervisor
+	// has it and is waiting for the lock.
+	time.Sleep(50 * time.Millisecond)
+	tr.cancel()
+	tr.mu.Unlock()
+
+	waitFor(t, "the unowned session to be closed", session.isClosed)
 }

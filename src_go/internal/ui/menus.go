@@ -8,6 +8,7 @@ import (
 
 	"github.com/dennis2lee/live-translation/src_go/internal/audio"
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
+	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 	"github.com/dennis2lee/live-translation/src_go/internal/translator"
 )
 
@@ -42,6 +43,10 @@ type menuBar struct {
 	lineCounts map[int]*fyne.MenuItem
 
 	deviceMenu *fyne.Menu
+
+	// builtLabels is what sync last rebuilt the menu with. See sync.
+	built       bool
+	builtLabels string
 }
 
 func newMenuBar(w *Window) *menuBar {
@@ -254,8 +259,36 @@ func (m *menuBar) sync() {
 	for n, item := range m.lineCounts {
 		item.Checked = n == s.MaxLines
 	}
-	m.menu.Refresh()
+
+	// Rebuilt only when a label has moved, where the platform allows it.
+	//
+	// On macOS every MainMenu.Refresh leaks the menu it replaces: Fyne 2.8.0
+	// never releases the top-level NSMenuItem it allocates for each menu
+	// (completeDarwinMenu), so the whole tree under it stays, and never frees
+	// the C strings it builds the items from. Measured: 600 rebuilds left
+	// 33 350 NSMenuItems and 67 000 C strings behind, about 28 KB a time, and
+	// this ran on every m, 1, 2, 9 and f, and several times per Start.
+	// Check marks and enabled states need no rebuild there, so what is left
+	// is the status line and the direction labels: a few times an hour.
+	labels := m.status.Label
+	for _, key := range []int{1, 2} {
+		if item := m.directions[key]; item != nil {
+			labels += "\n" + item.Label
+		}
+	}
+	if menuStateIsLive() && m.built && labels == m.builtLabels {
+		return
+	}
+	m.built, m.builtLabels = true, labels
+	rebuildMenu(m.menu)
 }
+
+// Indirected for the tests: which platform's rule applies, and how often the
+// menu is really rebuilt.
+var (
+	menuStateIsLive = platform.MenuStateIsLive
+	rebuildMenu     = func(menu *fyne.MainMenu) { menu.Refresh() }
+)
 
 // directionItemLabel is a direction menu item: "Korean→Spanish (1)".
 func directionItemLabel(s config.Settings, key int) string {

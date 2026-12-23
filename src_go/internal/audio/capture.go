@@ -165,11 +165,10 @@ func (c *Capture) Start() (InputDevice, error) {
 	cfg := malgo.DefaultDeviceConfig(malgo.Capture)
 	cfg.Capture.Format = malgo.FormatF32
 	cfg.Capture.Channels = uint32(c.channels)
-	cfg.Capture.DeviceID = dev.id.Pointer()
 	cfg.SampleRate = uint32(c.nativeRate)
 	cfg.PeriodSizeInMilliseconds = CallbackMS
 
-	device, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: c.onAudio})
+	device, err := initDevice(ctx.Context, cfg, dev.id, malgo.DeviceCallbacks{Data: c.onAudio})
 	if err != nil {
 		resampler.Close()
 		c.resampler.Store(nil)

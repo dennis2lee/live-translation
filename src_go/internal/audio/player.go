@@ -341,7 +341,6 @@ func (p *Player) Start() (OutputDevice, error) {
 	cfg := malgo.DefaultDeviceConfig(malgo.Playback)
 	cfg.Playback.Format = malgo.FormatS16
 	cfg.Playback.Channels = uint32(p.devChan)
-	cfg.Playback.DeviceID = dev.id.Pointer()
 	cfg.SampleRate = uint32(p.devRate)
 	cfg.PeriodSizeInMilliseconds = PlayCallbackMS
 
@@ -353,7 +352,7 @@ func (p *Player) Start() (OutputDevice, error) {
 	p.closing.Store(false)
 	p.active.Store(state)
 
-	device, err := malgo.InitDevice(ctx.Context, cfg, p.callbacks())
+	device, err := initDevice(ctx.Context, cfg, dev.id, p.callbacks())
 	if err != nil {
 		p.active.Store(nil)
 		converter.Close()

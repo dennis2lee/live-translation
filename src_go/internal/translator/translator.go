@@ -704,7 +704,14 @@ func (t *Translator) supervise(ctx context.Context) {
 			cancel()
 		}
 
-		senderDone.Wait()
+		// The sessions are closed before the sender is waited for, not after.
+		// A send can stall without failing — the network stops carrying
+		// packets and the socket's buffer fills — and closing the session
+		// under it is the only thing that lets it return. Waiting first
+		// meant Stop sat out its whole six seconds on the UI goroutine and
+		// then left the supervisor, the sender, the receive loop and the
+		// socket behind for as long as the system took to give up on the
+		// connection. TestStoppingDoesNotWaitBehindAStalledSend.
 		t.mu.Lock()
 		active := t.active
 		t.active = nil
@@ -722,6 +729,7 @@ func (t *Translator) supervise(ctx context.Context) {
 		}
 		// A session kept open across a swap is still ours to close.
 		t.retireAny("the translator is stopping")
+		senderDone.Wait()
 		// The watchdogs are already unblocked by the cancel above; this is
 		// what makes a stopped run leave nothing of itself behind.
 		t.retireWG.Wait()
@@ -749,6 +757,14 @@ func (t *Translator) supervise(ctx context.Context) {
 				t.setState(StateConnecting, "")
 			}
 			holder = t.openSession(ctx, false)
+			if holder != nil && ctx.Err() != nil {
+				// It opened as the run was stopped. Nothing has adopted it
+				// yet, so the exit path above does not know it exists, and
+				// its receive loop only looks at the context between
+				// messages: on a quiet line that is an open session nobody
+				// owns.
+				t.closeSession(holder)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -1215,7 +1231,21 @@ func (t *Translator) watchRetirement(ctx context.Context, previous *sessionHolde
 		case <-time.After(grace):
 			t.retireIf(previous, "the replacement never spoke")
 		case <-previous.closed:
-			// Already closed, by the audio arriving or by shutdown.
+			// Closed already, by the audio arriving or by shutdown — or only
+			// marked so: a failed send marks the holder without closing the
+			// session, and one whose socket is still up went on being held
+			// until the replacement spoke, which in a quiet room is the
+			// next swap. retireIf does nothing when it is no longer held —
+			// and it is retireIf, never retireAny: after two swaps in one
+			// warm-up the session held now is the *next* one, and this
+			// watchdog has no business with it.
+			//
+			// The cost: whatever such a session would still have said is cut
+			// at the swap (5 of 5 fragments delivered before, 0 after). A
+			// send fails with the read side alive only after a write
+			// deadline or a resampler fault, when the session has heard
+			// nothing for seconds, so there is little left for it to say.
+			t.retireIf(previous, "it had already ended")
 		case <-ctx.Done():
 			t.retireIf(previous, "the translator is stopping")
 		}
@@ -1392,6 +1422,9 @@ func (t *Translator) sendLoop(ctx context.Context) {
 			}
 
 			if err := session.SendAudio(out); err != nil {
+				if ctx.Err() != nil {
+					return // the session was closed under it: the run is over
+				}
 				slog.Warn("send failed, will retry on the next session", "err", err)
 				carried = out // the retry the message promises
 				if rest := len(released) - i - 1; rest > 0 {

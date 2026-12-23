@@ -7,6 +7,7 @@ import (
 	"fyne.io/fyne/v2"
 
 	"github.com/dennis2lee/live-translation/src_go/internal/config"
+	"github.com/dennis2lee/live-translation/src_go/internal/platform"
 )
 
 // walk visits every item in a menu, submenu parents included — a parent is a
@@ -243,5 +244,103 @@ func TestResetToDefaults(t *testing.T) {
 	}
 	if !find(t, w, itoa(config.Default().FontSize)).Checked {
 		t.Error("the menu tick did not follow the reset")
+	}
+}
+
+// countRebuilds counts how often the menu bar is really rebuilt from here on,
+// under the given platform's rule.
+func countRebuilds(t *testing.T, live bool) *int {
+	t.Helper()
+	wasLive, wasRebuild := menuStateIsLive, rebuildMenu
+	t.Cleanup(func() { menuStateIsLive, rebuildMenu = wasLive, wasRebuild })
+	n := new(int)
+	menuStateIsLive = func() bool { return live }
+	rebuildMenu = func(*fyne.MainMenu) { *n++ }
+	return n
+}
+
+// On macOS a rebuild leaks the menu it replaces (Fyne's, measured at about
+// 28 KB), and the keys a user leans on all day change nothing a rebuild is
+// needed for: a check mark is read from the item when the menu opens. Until
+// this was pinned, every one of these presses rebuilt the menu.
+func TestTheKeysDoNotRebuildTheMacMenu(t *testing.T) {
+	w := newTestWindow(t)
+	rebuilds := countRebuilds(t, true)
+	for i := 0; i < 5; i++ {
+		w.ToggleMute()
+		w.ToggleCompletePhrases()
+		w.SetDirectionKey(2)
+		w.SetDirectionKey(1)
+		w.update(func(s *config.Settings) { s.ShowSourceText = !s.ShowSourceText })
+	}
+	if *rebuilds != 0 {
+		t.Fatalf("the menu was rebuilt %d times for changes that move no label", *rebuilds)
+	}
+	// And the items still say what is true, which is all the menu reads.
+	if !w.menus.directions[1].Checked || w.menus.directions[2].Checked {
+		t.Fatal("the direction items no longer follow the direction")
+	}
+	if w.menus.mute.Checked != w.muted {
+		t.Fatal("the mute item no longer follows the mute")
+	}
+}
+
+// A label is drawn from what the menu was built with, so a label that moves
+// has to rebuild it — once, not once per sync.
+func TestAChangedLabelRebuildsTheMacMenuOnce(t *testing.T) {
+	w := newTestWindow(t)
+	rebuilds := countRebuilds(t, true)
+
+	w.errorDetail = "no network"
+	w.syncActions()
+	w.syncActions()
+	if *rebuilds != 1 {
+		t.Fatalf("a new status line rebuilt the menu %d times, want 1", *rebuilds)
+	}
+	if got := w.menus.status.Label; !strings.Contains(got, "no network") {
+		t.Fatalf("status line = %q", got)
+	}
+
+	// The direction labels follow the pair in Preferences.
+	w.update(func(s *config.Settings) { s.KeyFrom, s.KeyTo = "es", "en" })
+	if *rebuilds != 2 {
+		t.Fatalf("a new language pair left the menu rebuilt %d times, want 2", *rebuilds)
+	}
+	if got := w.menus.directions[1].Label; !strings.Contains(got, "Spanish") {
+		t.Fatalf("direction item = %q", got)
+	}
+}
+
+// Elsewhere Fyne draws the menu from what the last rebuild gave it, check
+// marks included, so every sync still rebuilds.
+func TestOffTheMacEverySyncRebuildsTheMenu(t *testing.T) {
+	w := newTestWindow(t)
+	rebuilds := countRebuilds(t, false)
+	w.ToggleMute()
+	w.ToggleMute()
+	if *rebuilds < 2 {
+		t.Fatalf("the menu was rebuilt %d times for two changes", *rebuilds)
+	}
+}
+
+// The menu bar asks the platform's own rule. The three tests above all put a
+// rule of their own in its place, so nothing else notices if menuStateIsLive
+// is pointed at a different predicate — and platform.MenuIsDrawnInWindow has
+// the same shape and answers the opposite. Nothing is stubbed here but the
+// count.
+func TestTheMenuBarUsesThePlatformsRule(t *testing.T) {
+	w := newTestWindow(t)
+	was := rebuildMenu
+	t.Cleanup(func() { rebuildMenu = was })
+	n := 0
+	rebuildMenu = func(*fyne.MainMenu) { n++ }
+
+	w.ToggleMute()
+	w.ToggleMute()
+
+	if live := platform.MenuStateIsLive(); live && n != 0 {
+		t.Fatalf("the menu reads its state live here, and it was rebuilt %d times for two mutes", n)
+	} else if !live && n < 2 {
+		t.Fatalf("the menu does not read its state live here, and it was rebuilt %d times for two mutes", n)
 	}
 }

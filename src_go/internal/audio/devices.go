@@ -18,8 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/gen2brain/malgo"
 )
@@ -292,4 +294,27 @@ func FakeOutputForTests(name string, id byte) OutputDevice {
 	d := OutputDevice{Name: name}
 	d.id[0] = id
 	return d
+}
+
+// initDevice opens the device with this ID.
+//
+// malgo's own way to name a device is DeviceID.Pointer, which is C.CBytes:
+// 256 bytes of C memory per call that nothing ever frees, and malgo exports
+// no way to free it. Every open leaked one — each Start, each reopened
+// output, each level test — 291 blocks after 300 opens, counted with leaks(1).
+// The ID is handed over as pinned Go memory instead. miniaudio copies it into
+// the device before ma_device_init returns and uses the copy from then on, so
+// the pin need only last the call.
+func initDevice(ctx malgo.Context, cfg malgo.DeviceConfig, id malgo.DeviceID, callbacks malgo.DeviceCallbacks) (*malgo.Device, error) {
+	pinned := new(malgo.DeviceID)
+	*pinned = id
+	var pin runtime.Pinner
+	pin.Pin(pinned)
+	defer pin.Unpin()
+	if cfg.DeviceType == malgo.Capture {
+		cfg.Capture.DeviceID = unsafe.Pointer(pinned)
+	} else {
+		cfg.Playback.DeviceID = unsafe.Pointer(pinned)
+	}
+	return malgo.InitDevice(ctx, cfg, callbacks)
 }
